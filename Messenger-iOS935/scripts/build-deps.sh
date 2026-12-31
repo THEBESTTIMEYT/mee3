@@ -161,6 +161,17 @@ if [ ! -f "${PREFIX}/lib/libolm.a" ]; then
   if [ ! -d "olm-${OLM_VERSION}" ]; then
     git clone --depth 1 --branch "${OLM_VERSION}" https://gitlab.matrix.org/matrix-org/olm.git "olm-${OLM_VERSION}"
   fi
+  # Fix upstream libolm bug rejected by Apple Clang 16/17 (Xcode 16.4):
+  # 'other_pos' is incremented so it must be pointer-to-const, not const pointer.
+  python3 -c "
+from pathlib import Path
+p = Path('olm-${OLM_VERSION}/include/olm/list.hh')
+text = p.read_text()
+fixed = text.replace('T * const other_pos = other._data;', 'T const * other_pos = other._data;')
+if fixed != text:
+    p.write_text(fixed)
+    print('==> Patched libolm include/olm/list.hh (other_pos)')
+"
   rm -rf "olm-${OLM_VERSION}/build-armv7"
   mkdir -p "olm-${OLM_VERSION}/build-armv7"
   cd "olm-${OLM_VERSION}/build-armv7"
