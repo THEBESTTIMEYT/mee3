@@ -209,7 +209,7 @@ final class E2EEManager {
         guard let acct = accountHandle else {
             return nil
         }
-        return message.withCString { msgPtr in
+        return message.withCString { msgPtr -> String? in
             guard let sigPtr = olm_bridge_account_sign(acct, msgPtr) else {
                 return nil
             }

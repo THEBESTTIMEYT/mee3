@@ -74,12 +74,12 @@ final class MatrixClient {
                 error_msg: nil
             )
 
-            let ok = method.withCString { methodPtr in
-                urlString.withCString { urlPtr in
+            let ok: Int32 = method.withCString { methodPtr -> Int32 in
+                urlString.withCString { urlPtr -> Int32 in
                     if let body = bodyJSON {
-                        return body.withCString { bodyPtr in
+                        return body.withCString { bodyPtr -> Int32 in
                             if let authToken = token, !authToken.isEmpty {
-                                return authToken.withCString { tokenPtr in
+                                return authToken.withCString { tokenPtr -> Int32 in
                                     return curl_http_request(methodPtr, urlPtr, tokenPtr, bodyPtr, timeoutSeconds, &response)
                                 }
                             } else {
@@ -88,7 +88,7 @@ final class MatrixClient {
                         }
                     } else {
                         if let authToken = token, !authToken.isEmpty {
-                            return authToken.withCString { tokenPtr in
+                            return authToken.withCString { tokenPtr -> Int32 in
                                 return curl_http_request(methodPtr, urlPtr, tokenPtr, nil, timeoutSeconds, &response)
                             }
                         } else {
