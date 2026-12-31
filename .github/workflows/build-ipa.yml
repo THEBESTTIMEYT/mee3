@@ -43,35 +43,54 @@ jobs:
           fi
           "${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc" --version
 
+      - name: Detect iOS project directory
+        id: detect
+        run: |
+          if [ -f "Messenger-iOS935/scripts/build-deps.sh" ]; then
+            echo "PROJECT_DIR=${GITHUB_WORKSPACE}/Messenger-iOS935" >> "$GITHUB_ENV"
+            echo "Using subfolder: Messenger-iOS935"
+          elif [ -f "scripts/build-deps.sh" ]; then
+            echo "PROJECT_DIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+            echo "Using repository root"
+          else
+            echo "::error::Could not find scripts/build-deps.sh in repository root or Messenger-iOS935/"
+            ls -la
+            exit 1
+          fi
+
       - name: Fetch iPhoneOS13.7.sdk from theos/sdks
         run: |
-          mkdir -p "${PWD}/build/sdks"
+          mkdir -p "${GITHUB_WORKSPACE}/build/SDKs"
           git clone --depth=1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
           git -C /tmp/theos-sdks sparse-checkout set "${SDK_VERSION}"
-          cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${PWD}/build/sdks/${SDK_VERSION}"
+          cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${GITHUB_WORKSPACE}/build/SDKs/${SDK_VERSION}"
           rm -rf /tmp/theos-sdks
-          ls -la "${PWD}/build/sdks/${SDK_VERSION}"
+          ls -la "${GITHUB_WORKSPACE}/build/SDKs/${SDK_VERSION}"
 
       - name: Cache static ARMv7 dependencies (OpenSSL 3.x, libcurl, libolm 3.2.15)
         id: cache-deps
         uses: actions/cache@v4
         with:
-          path: deps/prefix
+          path: |
+            deps/prefix
+            Messenger-iOS935/deps/prefix
           key: ios935-armv7-openssl3015-curl891-olm3215-v1
 
       - name: Build static ARMv7 dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
+          cd "${PROJECT_DIR}"
           chmod +x scripts/build-deps.sh
-          ./scripts/build-deps.sh "${PWD}/build/sdks/${SDK_VERSION}"
+          ./scripts/build-deps.sh "${GITHUB_WORKSPACE}/build/SDKs/${SDK_VERSION}"
 
       - name: Compile C compatibility & crypto bridges (armv7-apple-ios9.0)
         run: |
+          cd "${PROJECT_DIR}"
           mkdir -p build/obj
-          SDK="${PWD}/build/sdks/${SDK_VERSION}"
-          PREFIX="${PWD}/deps/prefix"
+          SDK="${GITHUB_WORKSPACE}/build/SDKs/${SDK_VERSION}"
+          PREFIX="${PROJECT_DIR}/deps/prefix"
           CC="$(xcrun -f clang)"
-          CFLAGS="-arch armv7 -isysroot ${SDK} -miphoneos-version-min=9.0 -Os -I${PWD}/CBridge -I${PREFIX}/include"
+          CFLAGS="-arch armv7 -isysroot ${SDK} -miphoneos-version-min=9.0 -Os -I${PROJECT_DIR}/CBridge -I${PREFIX}/include"
 
           "${CC}" ${CFLAGS} -c CBridge/compat.c -o build/obj/compat.o
           "${CC}" ${CFLAGS} -c CBridge/curl_bridge.c -o build/obj/curl_bridge.o
@@ -80,9 +99,10 @@ jobs:
 
       - name: Compile & Link Swift 5.1.5 App Binary (armv7-apple-ios9.0)
         run: |
+          cd "${PROJECT_DIR}"
           mkdir -p build/out
-          SDK="${PWD}/build/sdks/${SDK_VERSION}"
-          PREFIX="${PWD}/deps/prefix"
+          SDK="${GITHUB_WORKSPACE}/build/SDKs/${SDK_VERSION}"
+          PREFIX="${PROJECT_DIR}/deps/prefix"
           SWIFTC="${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc"
           SWIFT_LIBS="${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos"
 
@@ -92,7 +112,7 @@ jobs:
             -target armv7-apple-ios9.0 \
             -sdk "${SDK}" \
             -import-objc-header CBridge/Bridging-Header.h \
-            -I "${PWD}/CBridge" \
+            -I "${PROJECT_DIR}/CBridge" \
             -I "${PREFIX}/include" \
             Sources/*.swift \
             build/obj/compat.o \
@@ -119,11 +139,12 @@ jobs:
 
       - name: Package & ldid -S Sign Messenger-iOS935.ipa
         run: |
+          cd "${PROJECT_DIR}"
           chmod +x scripts/package-ipa.sh scripts/generate-icons.py
           ./scripts/package-ipa.sh \
-            "${PWD}/build/out/Messenger" \
+            "${PROJECT_DIR}/build/out/Messenger" \
             "${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos" \
-            "${PWD}/Messenger-iOS935.ipa"
+            "${GITHUB_WORKSPACE}/Messenger-iOS935.ipa"
 
       - name: Upload Messenger-iOS935.ipa Artifact
         uses: actions/upload-artifact@v4

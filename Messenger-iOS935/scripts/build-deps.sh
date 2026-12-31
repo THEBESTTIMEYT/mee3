@@ -19,7 +19,7 @@ CC_BIN="$(xcrun -f clang)"
 CXX_BIN="$(xcrun -f clang++)"
 AR_BIN="$(xcrun -f ar)"
 RANLIB_BIN="$(xcrun -f ranlib)"
-COMMON_CFLAGS="-arch armv7 -isysroot ${SDK_PATH} -miphoneos-version-min=9.0 -Os -fembed-bitcode-marker=0"
+COMMON_CFLAGS="-arch armv7 -isysroot ${SDK_PATH} -miphoneos-version-min=9.0 -Os"
 
 # 1. OpenSSL 3.x (static, ARMv7, no-asm for clean cross-compile)
 if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
@@ -30,7 +30,7 @@ if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
     tar -xzf openssl.tar.gz
   fi
   cd "openssl-${OPENSSL_VERSION}"
-  export CROSS_TOP="$(dirname "$(dirname "$(dirname "${SDK_PATH}")")")"
+  export CROSS_TOP="$(dirname "$(dirname "${SDK_PATH}")")"
   export CROSS_SDK="$(basename "${SDK_PATH}")"
   export CC="${CC_BIN} ${COMMON_CFLAGS}"
   ./Configure iphoneos-cross \
