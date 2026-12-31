@@ -35,18 +35,14 @@ int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t m
     return (host_subminor >= subminor) ? 1 : 0;
 }
 
-/* Lock-free capability query */
-bool __atomic_is_lock_free(size_t size, const volatile void *ptr) {
+/* Lock-free capability query (exported as Mach-O ___atomic_is_lock_free without colliding with Clang's builtin) */
+bool compat_atomic_is_lock_free(size_t size, const volatile void *ptr) __asm__("___atomic_is_lock_free");
+bool compat_atomic_is_lock_free(size_t size, const volatile void *ptr) {
     (void)ptr;
     if (size == 1 || size == 2 || size == 4) {
         return true;
     }
     return false;
-}
-
-/* Underscore-prefixed alias referenced by older Swift/LLVM ARMv7 objects */
-bool ___atomic_is_lock_free(size_t size, const volatile void *ptr) {
-    return __atomic_is_lock_free(size, ptr);
 }
 
 /* ---- 32-bit atomics ---- */
