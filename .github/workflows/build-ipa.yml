@@ -16,15 +16,19 @@ jobs:
     env:
       SWIFT_TOOLCHAIN_URL: https://download.swift.org/swift-5.1.5-release/xcode/swift-5.1.5-RELEASE/swift-5.1.5-RELEASE-osx.pkg
       SWIFT_TOOLCHAIN_DIR: /Library/Developer/Toolchains/swift-5.1.5-RELEASE.xctoolchain
-      SDK_VERSION: iPhoneOS13.5.sdk
+      SDK_VERSION: iPhoneOS13.7.sdk
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools (ldid, cmake, automake, pkg-config)
+      - name: Install ldid without upgrading existing tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
-          brew install ldid cmake autoconf automake libtool pkg-config
+          brew unlink openssl@1.1 || true
+          brew install ldid
 
       - name: Install Swift 5.1.5 Toolchain
         run: |
@@ -36,10 +40,11 @@ jobs:
           fi
           "${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc" --version
 
-      - name: Fetch iPhoneOS13.5.sdk from theos/sdks
+      - name: Fetch iPhoneOS13.7.sdk from theos/sdks
         run: |
           mkdir -p "${PWD}/build/sdks"
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
+          git -C /tmp/theos-sdks sparse-checkout set "${SDK_VERSION}"
           cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${PWD}/build/sdks/${SDK_VERSION}"
           rm -rf /tmp/theos-sdks
           ls -la "${PWD}/build/sdks/${SDK_VERSION}"
