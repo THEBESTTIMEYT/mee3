@@ -22,13 +22,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ldid without upgrading existing tools
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      - name: Install ldid (prebuilt binary, no Homebrew openssl@3 conflict)
         run: |
-          brew unlink openssl@1.1 || true
-          brew install ldid
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "==> Downloading prebuilt Procursus ldid_macosx_x86_64..."
+            curl -fSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64" -o /tmp/ldid
+            sudo install -m755 /tmp/ldid /usr/local/bin/ldid
+            rm -f /tmp/ldid
+          fi
+          which ldid
+          ldid -h >/dev/null 2>&1 || true
 
       - name: Install Swift 5.1.5 Toolchain
         run: |
