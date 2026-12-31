@@ -167,3 +167,45 @@ bool __atomic_compare_exchange_8(
     pthread_mutex_unlock(&g_atomic_mutex_64);
     return ok;
 }
+
+uint32_t __atomic_fetch_or_4(volatile void *ptr, uint32_t val, int memorder) {
+    (void)memorder;
+    return __sync_fetch_and_or((volatile uint32_t *)ptr, val);
+}
+
+uint32_t __atomic_fetch_and_4(volatile void *ptr, uint32_t val, int memorder) {
+    (void)memorder;
+    return __sync_fetch_and_and((volatile uint32_t *)ptr, val);
+}
+
+uint32_t __atomic_fetch_xor_4(volatile void *ptr, uint32_t val, int memorder) {
+    (void)memorder;
+    return __sync_fetch_and_xor((volatile uint32_t *)ptr, val);
+}
+
+uint64_t __atomic_fetch_or_8(volatile void *ptr, uint64_t val, int memorder) {
+    (void)memorder;
+    pthread_mutex_lock(&g_atomic_mutex_64);
+    uint64_t old = *(volatile uint64_t *)ptr;
+    *(volatile uint64_t *)ptr = old | val;
+    pthread_mutex_unlock(&g_atomic_mutex_64);
+    return old;
+}
+
+uint64_t __atomic_fetch_and_8(volatile void *ptr, uint64_t val, int memorder) {
+    (void)memorder;
+    pthread_mutex_lock(&g_atomic_mutex_64);
+    uint64_t old = *(volatile uint64_t *)ptr;
+    *(volatile uint64_t *)ptr = old & val;
+    pthread_mutex_unlock(&g_atomic_mutex_64);
+    return old;
+}
+
+uint64_t __atomic_fetch_xor_8(volatile void *ptr, uint64_t val, int memorder) {
+    (void)memorder;
+    pthread_mutex_lock(&g_atomic_mutex_64);
+    uint64_t old = *(volatile uint64_t *)ptr;
+    *(volatile uint64_t *)ptr = old ^ val;
+    pthread_mutex_unlock(&g_atomic_mutex_64);
+    return old;
+}

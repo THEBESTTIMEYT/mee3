@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps/prefix
-          key: ios935-armv7-openssl3015-curl891-olm3215-v2
+          key: ios935-armv7-openssl3015-curl891-olm3215-v3
 
       - name: Build static ARMv7 dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'

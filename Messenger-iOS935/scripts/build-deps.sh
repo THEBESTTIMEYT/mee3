@@ -58,6 +58,7 @@ if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
     no-dso \
     no-ui-console \
     no-engine \
+    -DBROKEN_CLANG_ATOMICS \
     --libdir=lib \
     --prefix="${PREFIX}" \
     --openssldir="${PREFIX}/ssl"
