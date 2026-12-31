@@ -350,37 +350,47 @@ final class E2EEManager {
             case .failure(let err):
                 completion(.failure(err))
             case .success(let secretData):
-                guard let encryptedMap = secretData["encrypted"] as? [String: Any],
-                      let firstKeyObj = encryptedMap.values.first as? [String: Any],
-                      let ivB64 = firstKeyObj["iv"] as? String,
-                      let ciphertextB64 = firstKeyObj["ciphertext"] as? String,
-                      let macB64 = firstKeyObj["mac"] as? String else {
+                guard let encryptedMap = secretData["encrypted"] as? [String: Any], !encryptedMap.isEmpty else {
                     completion(.failure(.crypto(message: "Missing m.megolm_backup.v1 secret in account data.")))
                     return
                 }
 
                 // Step 3: Decrypt m.megolm_backup.v1 private curve25519 key via OpenSSL HKDF-SHA256 + AES-256-CTR + HMAC-SHA256.
-                let privKeyPtr: UnsafeMutablePointer<CChar>? = raw4SKey.withUnsafeBufferPointer { keyBuf in
-                    ivB64.withCString { ivPtr in
-                        ciphertextB64.withCString { ctPtr in
-                            macB64.withCString { macPtr in
-                                crypto_4s_decrypt_secret(
-                                    keyBuf.baseAddress,
-                                    "m.megolm_backup.v1",
-                                    ivPtr,
-                                    ctPtr,
-                                    macPtr
-                                )
+                // Try every key entry in encryptedMap in case the account holds older 4S key IDs.
+                var decryptedPrivKey: String? = nil
+                for (_, rawEntry) in encryptedMap {
+                    guard let entryObj = rawEntry as? [String: Any],
+                          let ivB64 = entryObj["iv"] as? String,
+                          let ciphertextB64 = entryObj["ciphertext"] as? String,
+                          let macB64 = entryObj["mac"] as? String else {
+                        continue
+                    }
+                    let privKeyPtr: UnsafeMutablePointer<CChar>? = raw4SKey.withUnsafeBufferPointer { keyBuf -> UnsafeMutablePointer<CChar>? in
+                        ivB64.withCString { ivPtr -> UnsafeMutablePointer<CChar>? in
+                            ciphertextB64.withCString { ctPtr -> UnsafeMutablePointer<CChar>? in
+                                macB64.withCString { macPtr -> UnsafeMutablePointer<CChar>? in
+                                    return crypto_4s_decrypt_secret(
+                                        keyBuf.baseAddress,
+                                        "m.megolm_backup.v1",
+                                        ivPtr,
+                                        ctPtr,
+                                        macPtr
+                                    )
+                                }
                             }
                         }
                     }
+                    if let validPrivPtr = privKeyPtr {
+                        decryptedPrivKey = String(cString: validPrivPtr).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                        crypto_4s_free_string(validPrivPtr)
+                        break
+                    }
                 }
-                guard let validPrivPtr = privKeyPtr else {
+
+                guard let backupPrivKeyB64 = decryptedPrivKey, !backupPrivKeyB64.isEmpty else {
                     completion(.failure(.crypto(message: "4S HMAC verification failed. Wrong Recovery Key.")))
                     return
                 }
-                let backupPrivKeyB64 = String(cString: validPrivPtr)
-                crypto_4s_free_string(validPrivPtr)
 
                 // Step 4: Fetch latest room_keys backup version & encrypted Megolm sessions.
                 MatrixClient.shared.fetchRoomKeyBackupVersion { versionResult in
@@ -392,6 +402,7 @@ final class E2EEManager {
                             completion(.failure(.crypto(message: "No Megolm backup version found.")))
                             return
                         }
+                        let backupAlg = (versionObj["algorithm"] as? String) ?? "unknown"
                         MatrixClient.shared.fetchRoomKeys(version: version) { keysResult in
                             switch keysResult {
                             case .failure(let err):
@@ -402,7 +413,7 @@ final class E2EEManager {
                                     backupResponse: keysObj
                                 )
                                 if summary.imported == 0 && summary.total > 0 {
-                                    completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them.")))
+                                    completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them (\(backupAlg), err: \(summary.firstError)).")))
                                 } else {
                                     completion(.success(summary.imported))
                                 }
@@ -414,12 +425,30 @@ final class E2EEManager {
         }
     }
 
-    private func decryptAndStoreBackupKeys(backupPrivKeyB64: String, backupResponse: [String: Any]) -> (imported: Int, total: Int) {
+    private func describeBackupStage(_ code: Int32) -> String {
+        switch code {
+        case 1: return "null_arg"
+        case 2: return "priv_b64"
+        case 3: return "eph_b64"
+        case 4: return "ct_b64"
+        case 5: return "mac_b64"
+        case 6: return "x25519_key"
+        case 7: return "x25519_derive"
+        case 8: return "hkdf"
+        case 9: return "params"
+        case 10: return "mac_mismatch"
+        case 11: return "aes_cbc"
+        default: return "stage_\(code)"
+        }
+    }
+
+    private func decryptAndStoreBackupKeys(backupPrivKeyB64: String, backupResponse: [String: Any]) -> (imported: Int, total: Int, firstError: String) {
         guard let roomsMap = backupResponse["rooms"] as? [String: Any] else {
-            return (0, 0)
+            return (0, 0, "no_rooms")
         }
         var imported = 0
         var total = 0
+        var firstError = "none"
         lock.lock()
         for (roomId, rawRoom) in roomsMap {
             guard let roomObj = rawRoom as? [String: Any],
@@ -433,19 +462,26 @@ final class E2EEManager {
                       let ephemeral = sessionData["ephemeral"] as? String,
                       let ciphertext = sessionData["ciphertext"] as? String,
                       let mac = sessionData["mac"] as? String else {
+                    if firstError == "none" {
+                        firstError = "missing_fields"
+                    }
                     continue
                 }
 
-                let plainPtr: UnsafeMutablePointer<CChar>? = backupPrivKeyB64.withCString { privPtr in
-                    ephemeral.withCString { ephPtr in
-                        ciphertext.withCString { ctPtr in
-                            mac.withCString { macPtr in
-                                crypto_4s_decrypt_backup_session(privPtr, ephPtr, ctPtr, macPtr)
+                var stageErr: Int32 = 0
+                let plainPtr: UnsafeMutablePointer<CChar>? = backupPrivKeyB64.withCString { privPtr -> UnsafeMutablePointer<CChar>? in
+                    ephemeral.withCString { ephPtr -> UnsafeMutablePointer<CChar>? in
+                        ciphertext.withCString { ctPtr -> UnsafeMutablePointer<CChar>? in
+                            mac.withCString { macPtr -> UnsafeMutablePointer<CChar>? in
+                                return crypto_4s_decrypt_backup_session_diag(privPtr, ephPtr, ctPtr, macPtr, &stageErr)
                             }
                         }
                     }
                 }
                 guard let validPlain = plainPtr else {
+                    if firstError == "none" {
+                        firstError = describeBackupStage(stageErr)
+                    }
                     continue
                 }
                 let plainStr = String(cString: validPlain)
@@ -454,6 +490,9 @@ final class E2EEManager {
                 guard let parsed = SafeJSON.parseObject(plainStr),
                       let sessionKey = parsed["session_key"] as? String,
                       !sessionKey.isEmpty else {
+                    if firstError == "none" {
+                        firstError = "json_parse"
+                    }
                     continue
                 }
                 inboundSessions["\(roomId)|\(sessionId)"] = sessionKey
@@ -463,7 +502,7 @@ final class E2EEManager {
         defaults.set(inboundSessions, forKey: inboundSessionsKey)
         defaults.synchronize()
         lock.unlock()
-        return (imported, total)
+        return (imported, total, firstError)
     }
 
     // MARK: - Outbound Megolm Encryption (Send Messages in Encrypted Rooms)

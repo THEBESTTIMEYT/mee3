@@ -49,6 +49,19 @@ char *crypto_4s_decrypt_backup_session(
     const char *mac_b64
 );
 
+/*
+ * Same as crypto_4s_decrypt_backup_session, also writing a stage error code:
+ * 0=ok, 1=null_arg, 2=priv_b64, 3=eph_b64, 4=ct_b64, 5=mac_b64,
+ * 6=x25519_key, 7=x25519_derive, 8=hkdf, 9=params, 10=mac_mismatch, 11=aes_cbc.
+ */
+char *crypto_4s_decrypt_backup_session_diag(
+    const char *backup_private_key_b64,
+    const char *ephemeral_public_key_b64,
+    const char *ciphertext_b64,
+    const char *mac_b64,
+    int32_t *out_stage
+);
+
 void crypto_4s_free_string(char *str);
 
 #endif /* CRYPTO_4S_H */
