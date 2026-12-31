@@ -1,0 +1,125 @@
+name: Build Messenger iOS 9.3.5 (ARMv7) IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios935:
+    name: Compile armv7-apple-ios9.0 & Sign with ldid
+    runs-on: macos-13
+    timeout-minutes: 45
+
+    env:
+      SWIFT_TOOLCHAIN_URL: https://download.swift.org/swift-5.1.5-release/xcode/swift-5.1.5-RELEASE/swift-5.1.5-RELEASE-osx.pkg
+      SWIFT_TOOLCHAIN_DIR: /Library/Developer/Toolchains/swift-5.1.5-RELEASE.xctoolchain
+      SDK_VERSION: iPhoneOS13.5.sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (ldid, cmake, automake, pkg-config)
+        run: |
+          brew install ldid cmake autoconf automake libtool pkg-config
+
+      - name: Install Swift 5.1.5 Toolchain
+        run: |
+          if [ ! -d "${SWIFT_TOOLCHAIN_DIR}" ]; then
+            echo "==> Downloading Swift 5.1.5 macOS toolchain..."
+            curl -fSL "${SWIFT_TOOLCHAIN_URL}" -o /tmp/swift-5.1.5.pkg
+            sudo installer -pkg /tmp/swift-5.1.5.pkg -target /
+            rm -f /tmp/swift-5.1.5.pkg
+          fi
+          "${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc" --version
+
+      - name: Fetch iPhoneOS13.5.sdk from theos/sdks
+        run: |
+          mkdir -p "${PWD}/build/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
+          cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${PWD}/build/sdks/${SDK_VERSION}"
+          rm -rf /tmp/theos-sdks
+          ls -la "${PWD}/build/sdks/${SDK_VERSION}"
+
+      - name: Cache static ARMv7 dependencies (OpenSSL 3.x, libcurl, libolm 3.2.15)
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: deps/prefix
+          key: ios935-armv7-openssl3015-curl891-olm3215-v1
+
+      - name: Build static ARMv7 dependencies
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-deps.sh
+          ./scripts/build-deps.sh "${PWD}/build/sdks/${SDK_VERSION}"
+
+      - name: Compile C compatibility & crypto bridges (armv7-apple-ios9.0)
+        run: |
+          mkdir -p build/obj
+          SDK="${PWD}/build/sdks/${SDK_VERSION}"
+          PREFIX="${PWD}/deps/prefix"
+          CC="$(xcrun -f clang)"
+          CFLAGS="-arch armv7 -isysroot ${SDK} -miphoneos-version-min=9.0 -Os -I${PWD}/CBridge -I${PREFIX}/include"
+
+          "${CC}" ${CFLAGS} -c CBridge/compat.c -o build/obj/compat.o
+          "${CC}" ${CFLAGS} -c CBridge/curl_bridge.c -o build/obj/curl_bridge.o
+          "${CC}" ${CFLAGS} -c CBridge/crypto_4s.c -o build/obj/crypto_4s.o
+          "${CC}" ${CFLAGS} -c CBridge/olm_bridge.c -o build/obj/olm_bridge.o
+
+      - name: Compile & Link Swift 5.1.5 App Binary (armv7-apple-ios9.0)
+        run: |
+          mkdir -p build/out
+          SDK="${PWD}/build/sdks/${SDK_VERSION}"
+          PREFIX="${PWD}/deps/prefix"
+          SWIFTC="${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc"
+          SWIFT_LIBS="${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos"
+
+          "${SWIFTC}" \
+            -swift-version 5 \
+            -O \
+            -target armv7-apple-ios9.0 \
+            -sdk "${SDK}" \
+            -import-objc-header CBridge/Bridging-Header.h \
+            -I "${PWD}/CBridge" \
+            -I "${PREFIX}/include" \
+            Sources/*.swift \
+            build/obj/compat.o \
+            build/obj/curl_bridge.o \
+            build/obj/crypto_4s.o \
+            build/obj/olm_bridge.o \
+            "${PREFIX}/lib/libolm.a" \
+            "${PREFIX}/lib/libcurl.a" \
+            "${PREFIX}/lib/libssl.a" \
+            "${PREFIX}/lib/libcrypto.a" \
+            -L "${SWIFT_LIBS}" \
+            -framework UIKit \
+            -framework Foundation \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -framework Security \
+            -lc++ \
+            -lz \
+            -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+            -o build/out/Messenger
+
+          file build/out/Messenger
+          lipo -info build/out/Messenger
+
+      - name: Package & ldid -S Sign Messenger-iOS935.ipa
+        run: |
+          chmod +x scripts/package-ipa.sh scripts/generate-icons.py
+          ./scripts/package-ipa.sh \
+            "${PWD}/build/out/Messenger" \
+            "${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos" \
+            "${PWD}/Messenger-iOS935.ipa"
+
+      - name: Upload Messenger-iOS935.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Messenger-iOS935
+          path: Messenger-iOS935.ipa
+          retention-days: 30

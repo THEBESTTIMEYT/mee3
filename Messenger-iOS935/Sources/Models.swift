@@ -1,0 +1,105 @@
+import Foundation
+
+struct MatrixSession {
+    let homeserver: String
+    let userId: String
+    let deviceId: String
+    let accessToken: String
+
+    func toDictionary() -> [String: Any] {
+        return [
+            "homeserver": homeserver,
+            "user_id": userId,
+            "device_id": deviceId,
+            "access_token": accessToken
+        ]
+    }
+
+    static func fromDictionary(_ dict: [String: Any]) -> MatrixSession? {
+        guard let hs = dict["homeserver"] as? String, !hs.isEmpty,
+              let uid = dict["user_id"] as? String, !uid.isEmpty,
+              let did = dict["device_id"] as? String, !did.isEmpty,
+              let token = dict["access_token"] as? String, !token.isEmpty else {
+            return nil
+        }
+        return MatrixSession(homeserver: hs, userId: uid, deviceId: did, accessToken: token)
+    }
+}
+
+struct MatrixMessage {
+    let eventId: String
+    let roomId: String
+    let sender: String
+    let senderDisplayName: String
+    let timestampMs: Int64
+    var body: String
+    let isEncrypted: Bool
+    var isDecrypted: Bool
+    var decryptionError: String?
+    let isOutgoing: Bool
+    var sendState: MessageSendState
+    let rawEvent: [String: Any]?
+}
+
+enum MessageSendState: Int {
+    case sent = 0
+    case sending = 1
+    case failed = 2
+}
+
+struct MatrixRoom {
+    let roomId: String
+    var displayName: String
+    var lastMessagePreview: String
+    var lastTimestampMs: Int64
+    var unreadCount: Int
+    var isEncrypted: Bool
+    var encryptionAlgorithm: String?
+    var bridgeLabel: String?
+    var messages: [MatrixMessage]
+    var memberNames: [String: String]
+}
+
+struct DeviceKeyInfo {
+    let userId: String
+    let deviceId: String
+    let curve25519Key: String
+    let ed25519Key: String
+}
+
+struct SyncBatchResult {
+    let nextBatch: String
+    let roomsUpdated: [MatrixRoom]
+    let toDeviceCount: Int
+}
+
+enum MatrixClientError: Error {
+    case notAuthenticated
+    case network(code: Int32, message: String)
+    case http(status: Int32, body: String)
+    case invalidJSON
+    case apiError(code: String, message: String)
+    case crypto(message: String)
+
+    var readableMessage: String {
+        switch self {
+        case .notAuthenticated:
+            return "Please sign in with your Beeper Access Token."
+        case .network(let code, let message):
+            return "Network error (\(code)): \(message)"
+        case .http(let status, let body):
+            if let data = body.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+               let errMsg = obj["error"] as? String {
+                return "HTTP \(status): \(errMsg)"
+            }
+            return "HTTP \(status)"
+        case .invalidJSON:
+            return "Server returned invalid JSON."
+        case .apiError(let code, let message):
+            return "\(code): \(message)"
+        case .crypto(let message):
+            return "Encryption error: \(message)"
+        }
+    }
+}

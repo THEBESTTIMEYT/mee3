@@ -1,0 +1,54 @@
+#ifndef CRYPTO_4S_H
+#define CRYPTO_4S_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Decodes Beeper/Matrix 48-character Base58 Recovery Key (e.g., "EsTD ...")
+ * Verifies prefix bytes [0x8B, 0x01] and XOR parity checksum.
+ * Returns 1 on success and writes 32 raw bytes to out_key.
+ */
+int32_t crypto_4s_decode_recovery_key(
+    const char *recovery_key_base58,
+    uint8_t *out_key,
+    size_t out_key_len
+);
+
+/*
+ * Matrix 4S HKDF-SHA256 derivation wrapper (OpenSSL 3.x EVP_PKEY_HKDF).
+ * IMPORTANT: Calls EVP_PKEY_CTX_set1_hkdf_salt BEFORE EVP_PKEY_CTX_set1_hkdf_key!
+ */
+int32_t crypto_4s_hkdf_sha256(
+    const uint8_t *ikm, size_t ikm_len,
+    const uint8_t *salt, size_t salt_len,
+    const uint8_t *info, size_t info_len,
+    uint8_t *out_okm, size_t out_okm_len
+);
+
+/*
+ * Decrypts a Matrix m.secret_storage.v1.aes-hmac-sha2 secret (e.g., m.megolm_backup.v1).
+ * Returns newly allocated UTF-8 plaintext (caller frees with crypto_4s_free_string) or NULL.
+ */
+char *crypto_4s_decrypt_secret(
+    const uint8_t *raw_4s_key,
+    const char *secret_name,
+    const char *iv_b64,
+    const char *ciphertext_b64,
+    const char *mac_b64
+);
+
+/*
+ * Decrypts a single m.megolm_backup.v1.curve25519-aes-sha2 session entry.
+ * Returns newly allocated JSON string containing session_key or NULL.
+ */
+char *crypto_4s_decrypt_backup_session(
+    const char *backup_private_key_b64,
+    const char *ephemeral_public_key_b64,
+    const char *ciphertext_b64,
+    const char *mac_b64
+);
+
+void crypto_4s_free_string(char *str);
+
+#endif /* CRYPTO_4S_H */

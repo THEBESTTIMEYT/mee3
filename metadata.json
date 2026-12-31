@@ -1,0 +1,6 @@
+{
+  "name": "Messenger iOS 9.3.5 — Matrix/Beeper E2EE Client",
+  "description": "Standalone GitHub-ready native iOS 9.3.5 (ARMv7 32-bit) Matrix & Beeper Messenger repository with full inbound/outbound E2EE via libolm, OpenSSL 3.x, libcurl, Swift 5.1.5, and automated GitHub Actions IPA signing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

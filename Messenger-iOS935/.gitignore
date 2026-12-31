@@ -1,0 +1,9 @@
+# Build artifacts & dependencies
+build/
+deps/
+Payload/
+*.ipa
+*.o
+*.a
+*.dSYM/
+.DS_Store

@@ -1,0 +1,654 @@
+import Foundation
+
+// Full inbound AND outbound E2EE engine backed by C bridges:
+// - olm_bridge.c (libolm v3.2.15)
+// - crypto_4s.c (OpenSSL 3.x HKDF-SHA256 + Base58 + AES-256-CTR + Curve25519 backup decrypt)
+final class E2EEManager {
+    static let shared = E2EEManager()
+
+    private let defaults = UserDefaults.standard
+    private let accountPickleKey = "com.messenger.ios9.olm_account_pickle"
+    private let picklePassphrase = "messenger_ios935_local_device_key"
+    private let inboundSessionsKey = "com.messenger.ios9.megolm_inbound_sessions"
+    private let sharedDevicesKey = "com.messenger.ios9.megolm_shared_devices"
+    private let uploadedKeysFlag = "com.messenger.ios9.device_keys_uploaded"
+
+    private var activeSession: MatrixSession?
+    private var accountHandle: UnsafeMutableRawPointer?
+    private var identityCurve25519: String = ""
+    private var identityEd25519: String = ""
+
+    // In-memory cache of inbound Megolm sessions keyed by "roomId|sessionId"
+    private var inboundSessions: [String: String] = [:]
+    // Outbound Megolm session pickles keyed by roomId
+    private var outboundSessions: [String: UnsafeMutableRawPointer] = [:]
+    // Track devices that already received the active outbound session for a room
+    private var sharedDevicesByRoom: [String: Set<String>] = [:]
+    // Track outbound 1:1 Olm session pickles keyed by recipient curve25519 key
+    private var olmSessionsByCurve: [String: UnsafeMutableRawPointer] = [:]
+
+    private let lock = NSLock()
+
+    private init() {}
+
+    func bootstrap(for session: MatrixSession) {
+        lock.lock()
+        self.activeSession = session
+        loadOrCreateAccount()
+        loadInboundSessionsFromDisk()
+        lock.unlock()
+
+        uploadKeysIfNeeded(forceOneTimeKeys: false)
+    }
+
+    func resetAll() {
+        lock.lock()
+        if let acct = accountHandle {
+            olm_bridge_account_free(acct)
+            accountHandle = nil
+        }
+        for (_, sess) in outboundSessions {
+            olm_bridge_outbound_group_free(sess)
+        }
+        outboundSessions.removeAll()
+        for (_, olmSess) in olmSessionsByCurve {
+            olm_bridge_olm_session_free(olmSess)
+        }
+        olmSessionsByCurve.removeAll()
+        inboundSessions.removeAll()
+        sharedDevicesByRoom.removeAll()
+        activeSession = nil
+        defaults.removeObject(forKey: accountPickleKey)
+        defaults.removeObject(forKey: inboundSessionsKey)
+        defaults.removeObject(forKey: sharedDevicesKey)
+        defaults.removeObject(forKey: uploadedKeysFlag)
+        defaults.synchronize()
+        lock.unlock()
+    }
+
+    func saveState() {
+        lock.lock()
+        persistAccountLocked()
+        defaults.set(inboundSessions, forKey: inboundSessionsKey)
+        defaults.synchronize()
+        lock.unlock()
+    }
+
+    private func loadOrCreateAccount() {
+        if let savedPickle = defaults.string(forKey: accountPickleKey), !savedPickle.isEmpty {
+            let restored = savedPickle.withCString { picklePtr in
+                picklePassphrase.withCString { passPtr in
+                    olm_bridge_account_unpickle(picklePtr, passPtr)
+                }
+            }
+            if let validAcct = restored {
+                accountHandle = validAcct
+                readIdentityKeysLocked()
+                return
+            }
+        }
+        accountHandle = olm_bridge_account_create()
+        readIdentityKeysLocked()
+        persistAccountLocked()
+    }
+
+    private func readIdentityKeysLocked() {
+        guard let acct = accountHandle else {
+            return
+        }
+        if let keysCStr = olm_bridge_account_identity_keys(acct) {
+            let keysJSON = String(cString: keysCStr)
+            olm_bridge_free_string(keysCStr)
+            if let dict = SafeJSON.parseObject(keysJSON) {
+                identityCurve25519 = (dict["curve25519"] as? String) ?? ""
+                identityEd25519 = (dict["ed25519"] as? String) ?? ""
+            }
+        }
+    }
+
+    private func persistAccountLocked() {
+        guard let acct = accountHandle else {
+            return
+        }
+        if let pickled = picklePassphrase.withCString({ passPtr in
+            olm_bridge_account_pickle(acct, passPtr)
+        }) {
+            let pickleStr = String(cString: pickled)
+            olm_bridge_free_string(pickled)
+            defaults.set(pickleStr, forKey: accountPickleKey)
+        }
+    }
+
+    private func loadInboundSessionsFromDisk() {
+        if let saved = defaults.dictionary(forKey: inboundSessionsKey) as? [String: String] {
+            inboundSessions = saved
+        }
+    }
+
+    // MARK: - Device Identity & One-Time Key Upload
+    func uploadKeysIfNeeded(forceOneTimeKeys: Bool) {
+        lock.lock()
+        guard let session = activeSession,
+              let acct = accountHandle,
+              !identityCurve25519.isEmpty,
+              !identityEd25519.isEmpty else {
+            lock.unlock()
+            return
+        }
+
+        let alreadyUploaded = defaults.bool(forKey: uploadedKeysFlag)
+        var payload = [String: Any]()
+
+        if !alreadyUploaded {
+            var deviceKeys: [String: Any] = [
+                "user_id": session.userId,
+                "device_id": session.deviceId,
+                "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+                "keys": [
+                    "curve25519:\(session.deviceId)": identityCurve25519,
+                    "ed25519:\(session.deviceId)": identityEd25519
+                ]
+            ]
+            let canonical = CanonicalJSON.stringify(deviceKeys)
+            if let sig = signWithAccountLocked(canonical) {
+                deviceKeys["signatures"] = [
+                    session.userId: [
+                        "ed25519:\(session.deviceId)": sig
+                    ]
+                ]
+                payload["device_keys"] = deviceKeys
+            }
+        }
+
+        if !alreadyUploaded || forceOneTimeKeys {
+            olm_bridge_account_generate_otks(acct, 25)
+            if let otkCStr = olm_bridge_account_one_time_keys(acct) {
+                let otkJSON = String(cString: otkCStr)
+                olm_bridge_free_string(otkCStr)
+                if let parsed = SafeJSON.parseObject(otkJSON),
+                   let curveMap = parsed["curve25519"] as? [String: String] {
+                    var signedOTKs = [String: Any]()
+                    for (keyId, keyVal) in curveMap {
+                        var entry: [String: Any] = ["key": keyVal]
+                        let canonicalEntry = CanonicalJSON.stringify(entry)
+                        if let sig = signWithAccountLocked(canonicalEntry) {
+                            entry["signatures"] = [
+                                session.userId: [
+                                    "ed25519:\(session.deviceId)": sig
+                                ]
+                            ]
+                            signedOTKs["signed_curve25519:\(keyId)"] = entry
+                        }
+                    }
+                    if !signedOTKs.isEmpty {
+                        payload["one_time_keys"] = signedOTKs
+                    }
+                }
+            }
+            olm_bridge_account_mark_keys_published(acct)
+            persistAccountLocked()
+        }
+        lock.unlock()
+
+        if payload.isEmpty {
+            return
+        }
+
+        MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: payload) { [weak self] result in
+            if case .success = result {
+                self?.defaults.set(true, forKey: self?.uploadedKeysFlag ?? "")
+                self?.defaults.synchronize()
+            }
+        }
+    }
+
+    private func signWithAccountLocked(_ message: String) -> String? {
+        guard let acct = accountHandle else {
+            return nil
+        }
+        return message.withCString { msgPtr in
+            guard let sigPtr = olm_bridge_account_sign(acct, msgPtr) else {
+                return nil
+            }
+            let sig = String(cString: sigPtr)
+            olm_bridge_free_string(sigPtr)
+            return sig
+        }
+    }
+
+    // MARK: - Inbound to_device Processing (m.room_key)
+    func processToDeviceEvents(_ events: [[String: Any]]) {
+        lock.lock()
+        guard let acct = accountHandle else {
+            lock.unlock()
+            return
+        }
+        var imported = 0
+        for ev in events {
+            let type = (ev["type"] as? String) ?? ""
+            if type != "m.room.encrypted" {
+                continue
+            }
+            guard let content = ev["content"] as? [String: Any],
+                  let algorithm = content["algorithm"] as? String,
+                  algorithm == "m.olm.v1.curve25519-aes-sha2",
+                  let senderKey = content["sender_key"] as? String,
+                  let cipherMap = content["ciphertext"] as? [String: Any],
+                  let myEntry = cipherMap[identityCurve25519] as? [String: Any],
+                  let msgTypeNum = myEntry["type"] as? NSNumber,
+                  let body = myEntry["body"] as? String else {
+                continue
+            }
+
+            let plaintextPtr: UnsafeMutablePointer<CChar>? = senderKey.withCString { senderPtr in
+                body.withCString { bodyPtr in
+                    olm_bridge_decrypt_olm(acct, senderPtr, msgTypeNum.int32Value, bodyPtr)
+                }
+            }
+
+            guard let validPtr = plaintextPtr else {
+                continue
+            }
+            let decryptedStr = String(cString: validPtr)
+            olm_bridge_free_string(validPtr)
+
+            guard let decryptedObj = SafeJSON.parseObject(decryptedStr),
+                  let innerType = decryptedObj["type"] as? String,
+                  innerType == "m.room_key",
+                  let innerContent = decryptedObj["content"] as? [String: Any],
+                  let roomId = innerContent["room_id"] as? String,
+                  let sessionId = innerContent["session_id"] as? String,
+                  let sessionKey = innerContent["session_key"] as? String else {
+                continue
+            }
+
+            let cacheKey = "\(roomId)|\(sessionId)"
+            inboundSessions[cacheKey] = sessionKey
+            imported += 1
+        }
+        if imported > 0 {
+            persistAccountLocked()
+            defaults.set(inboundSessions, forKey: inboundSessionsKey)
+            defaults.synchronize()
+        }
+        lock.unlock()
+    }
+
+    // MARK: - Inbound Megolm Decryption
+    func decryptMegolmEvent(roomId: String, event: [String: Any]) -> [String: Any]? {
+        guard let content = event["content"] as? [String: Any],
+              let algorithm = content["algorithm"] as? String,
+              algorithm == "m.megolm.v1.aes-sha2",
+              let sessionId = content["session_id"] as? String,
+              let ciphertext = content["ciphertext"] as? String else {
+            return nil
+        }
+
+        lock.lock()
+        let sessionKey = inboundSessions["\(roomId)|\(sessionId)"]
+        lock.unlock()
+
+        guard let validKey = sessionKey else {
+            return nil
+        }
+
+        let decryptedPtr: UnsafeMutablePointer<CChar>? = validKey.withCString { keyPtr in
+            ciphertext.withCString { ctPtr in
+                olm_bridge_decrypt_megolm(keyPtr, ctPtr)
+            }
+        }
+        guard let validPtr = decryptedPtr else {
+            return nil
+        }
+        let jsonStr = String(cString: validPtr)
+        olm_bridge_free_string(validPtr)
+        return SafeJSON.parseObject(jsonStr)
+    }
+
+    // MARK: - 4S Recovery Key Import & Megolm Backup Decryption
+    func importRecoveryKey(
+        _ recoveryKeyInput: String,
+        completion: @escaping (Result<Int, MatrixClientError>) -> Void
+    ) {
+        let cleaned = recoveryKeyInput.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            completion(.failure(.crypto(message: "Recovery Key cannot be empty.")))
+            return
+        }
+
+        // Step 1: Decode Beeper's 48-char Base58 Recovery Key (EsTD ...) to 32-byte raw 4S key.
+        var raw4SKey = [UInt8](repeating: 0, count: 32)
+        let decodeOK = cleaned.withCString { keyCStr in
+            raw4SKey.withUnsafeMutableBufferPointer { bufPtr in
+                crypto_4s_decode_recovery_key(keyCStr, bufPtr.baseAddress, 32)
+            }
+        }
+        if decodeOK != 1 {
+            completion(.failure(.crypto(message: "Invalid Base58 Recovery Key (check EsTD prefix & checksum).")))
+            return
+        }
+
+        // Step 2: Fetch m.megolm_backup.v1 encrypted secret from Matrix account_data.
+        MatrixClient.shared.fetchAccountData(type: "m.megolm_backup.v1") { [weak self] accountResult in
+            guard let strongSelf = self else {
+                return
+            }
+            switch accountResult {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let secretData):
+                guard let encryptedMap = secretData["encrypted"] as? [String: Any],
+                      let firstKeyObj = encryptedMap.values.first as? [String: Any],
+                      let ivB64 = firstKeyObj["iv"] as? String,
+                      let ciphertextB64 = firstKeyObj["ciphertext"] as? String,
+                      let macB64 = firstKeyObj["mac"] as? String else {
+                    completion(.failure(.crypto(message: "Missing m.megolm_backup.v1 secret in account data.")))
+                    return
+                }
+
+                // Step 3: Decrypt m.megolm_backup.v1 private curve25519 key via OpenSSL HKDF-SHA256 + AES-256-CTR + HMAC-SHA256.
+                let privKeyPtr: UnsafeMutablePointer<CChar>? = raw4SKey.withUnsafeBufferPointer { keyBuf in
+                    ivB64.withCString { ivPtr in
+                        ciphertextB64.withCString { ctPtr in
+                            macB64.withCString { macPtr in
+                                crypto_4s_decrypt_secret(
+                                    keyBuf.baseAddress,
+                                    "m.megolm_backup.v1",
+                                    ivPtr,
+                                    ctPtr,
+                                    macPtr
+                                )
+                            }
+                        }
+                    }
+                }
+                guard let validPrivPtr = privKeyPtr else {
+                    completion(.failure(.crypto(message: "4S HMAC verification failed. Wrong Recovery Key.")))
+                    return
+                }
+                let backupPrivKeyB64 = String(cString: validPrivPtr)
+                crypto_4s_free_string(validPrivPtr)
+
+                // Step 4: Fetch latest room_keys backup version & encrypted Megolm sessions.
+                MatrixClient.shared.fetchRoomKeyBackupVersion { versionResult in
+                    switch versionResult {
+                    case .failure(let err):
+                        completion(.failure(err))
+                    case .success(let versionObj):
+                        guard let version = versionObj["version"] as? String else {
+                            completion(.failure(.crypto(message: "No Megolm backup version found.")))
+                            return
+                        }
+                        MatrixClient.shared.fetchRoomKeys(version: version) { keysResult in
+                            switch keysResult {
+                            case .failure(let err):
+                                completion(.failure(err))
+                            case .success(let keysObj):
+                                let imported = strongSelf.decryptAndStoreBackupKeys(
+                                    backupPrivKeyB64: backupPrivKeyB64,
+                                    backupResponse: keysObj
+                                )
+                                completion(.success(imported))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func decryptAndStoreBackupKeys(backupPrivKeyB64: String, backupResponse: [String: Any]) -> Int {
+        guard let roomsMap = backupResponse["rooms"] as? [String: Any] else {
+            return 0
+        }
+        var count = 0
+        lock.lock()
+        for (roomId, rawRoom) in roomsMap {
+            guard let roomObj = rawRoom as? [String: Any],
+                  let sessionsMap = roomObj["sessions"] as? [String: Any] else {
+                continue
+            }
+            for (sessionId, rawSess) in sessionsMap {
+                guard let sessObj = rawSess as? [String: Any],
+                      let sessionData = sessObj["session_data"] as? [String: Any],
+                      let ephemeral = sessionData["ephemeral"] as? String,
+                      let ciphertext = sessionData["ciphertext"] as? String,
+                      let mac = sessionData["mac"] as? String else {
+                    continue
+                }
+
+                let plainPtr: UnsafeMutablePointer<CChar>? = backupPrivKeyB64.withCString { privPtr in
+                    ephemeral.withCString { ephPtr in
+                        ciphertext.withCString { ctPtr in
+                            mac.withCString { macPtr in
+                                crypto_4s_decrypt_backup_session(privPtr, ephPtr, ctPtr, macPtr)
+                            }
+                        }
+                    }
+                }
+                guard let validPlain = plainPtr else {
+                    continue
+                }
+                let plainStr = String(cString: validPlain)
+                crypto_4s_free_string(validPlain)
+
+                guard let parsed = SafeJSON.parseObject(plainStr),
+                      let sessionKey = parsed["session_key"] as? String else {
+                    continue
+                }
+                inboundSessions["\(roomId)|\(sessionId)"] = sessionKey
+                count += 1
+            }
+        }
+        defaults.set(inboundSessions, forKey: inboundSessionsKey)
+        defaults.synchronize()
+        lock.unlock()
+        return count
+    }
+
+    // MARK: - Outbound Megolm Encryption (Send Messages in Encrypted Rooms)
+    func prepareAndEncryptMessage(
+        roomId: String,
+        body: String,
+        completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
+    ) {
+        guard let session = activeSession else {
+            completion(.failure(.notAuthenticated))
+            return
+        }
+
+        // Step 1: Ensure we have an outbound Megolm group session for this room.
+        lock.lock()
+        let outboundHandle = getOrCreateOutboundSessionLocked(roomId: roomId)
+        guard let validOutbound = outboundHandle,
+              let sessIdPtr = olm_bridge_outbound_group_id(validOutbound),
+              let sessKeyPtr = olm_bridge_outbound_group_key(validOutbound) else {
+            lock.unlock()
+            completion(.failure(.crypto(message: "Failed to create outbound Megolm group session.")))
+            return
+        }
+        let megolmSessionId = String(cString: sessIdPtr)
+        let megolmSessionKey = String(cString: sessKeyPtr)
+        olm_bridge_free_string(sessIdPtr)
+        olm_bridge_free_string(sessKeyPtr)
+        lock.unlock()
+
+        // Step 2: Query joined room members & their devices (including Beeper bridge bots).
+        MatrixClient.shared.fetchJoinedMembers(roomId: roomId) { [weak self] membersResult in
+            guard let strongSelf = self else {
+                return
+            }
+            var targetUsers = [session.userId]
+            if case .success(let members) = membersResult {
+                targetUsers = members
+            }
+
+            MatrixClient.shared.queryDeviceKeys(userIds: targetUsers) { queryResult in
+                switch queryResult {
+                case .failure(let err):
+                    completion(.failure(err))
+                case .success(let devices):
+                    // Determine which recipient devices have not yet received this Megolm session key.
+                    strongSelf.lock.lock()
+                    var alreadyShared = strongSelf.sharedDevicesByRoom[roomId] ?? Set<String>()
+                    let pendingDevices = devices.filter { dev in
+                        if dev.userId == session.userId && dev.deviceId == session.deviceId {
+                            return false
+                        }
+                        return !alreadyShared.contains("\(dev.userId)|\(dev.deviceId)")
+                    }
+                    strongSelf.lock.unlock()
+
+                    let finishEncryptAndReturn: () -> Void = {
+                        strongSelf.lock.lock()
+                        let eventPayload: [String: Any] = [
+                            "type": "m.room.message",
+                            "room_id": roomId,
+                            "content": [
+                                "msgtype": "m.text",
+                                "body": body
+                            ]
+                        ]
+                        guard let eventJSON = SafeJSON.encode(eventPayload),
+                              let currentOutbound = strongSelf.outboundSessions[roomId] else {
+                            strongSelf.lock.unlock()
+                            completion(.failure(.crypto(message: "Outbound Megolm session unavailable.")))
+                            return
+                        }
+                        let cipherPtr: UnsafeMutablePointer<CChar>? = eventJSON.withCString { evPtr in
+                            olm_bridge_group_encrypt(currentOutbound, evPtr)
+                        }
+                        guard let validCipherPtr = cipherPtr else {
+                            strongSelf.lock.unlock()
+                            completion(.failure(.crypto(message: "olm_group_encrypt failed.")))
+                            return
+                        }
+                        let ciphertextStr = String(cString: validCipherPtr)
+                        olm_bridge_free_string(validCipherPtr)
+                        let myCurve = strongSelf.identityCurve25519
+                        strongSelf.lock.unlock()
+
+                        let encryptedBody: [String: Any] = [
+                            "algorithm": "m.megolm.v1.aes-sha2",
+                            "sender_key": myCurve,
+                            "ciphertext": ciphertextStr,
+                            "session_id": megolmSessionId,
+                            "device_id": session.deviceId
+                        ]
+                        completion(.success(encryptedBody))
+                    }
+
+                    if pendingDevices.isEmpty {
+                        finishEncryptAndReturn()
+                        return
+                    }
+
+                    // Step 3: Claim one-time keys, establish 1:1 Olm sessions, and distribute m.room_key via sendToDevice.
+                    MatrixClient.shared.claimOneTimeKeys(devices: pendingDevices) { claimResult in
+                        var claimedOTKs = [String: String]()
+                        if case .success(let otkMap) = claimResult {
+                            claimedOTKs = otkMap
+                        }
+
+                        var toDeviceMessages = [String: [String: [String: Any]]]()
+                        let roomKeyEvent: [String: Any] = [
+                            "type": "m.room_key",
+                            "sender": session.userId,
+                            "sender_device": session.deviceId,
+                            "recipient": "",
+                            "content": [
+                                "algorithm": "m.megolm.v1.aes-sha2",
+                                "room_id": roomId,
+                                "session_id": megolmSessionId,
+                                "session_key": megolmSessionKey
+                            ]
+                        ]
+
+                        strongSelf.lock.lock()
+                        guard let acct = strongSelf.accountHandle else {
+                            strongSelf.lock.unlock()
+                            finishEncryptAndReturn()
+                            return
+                        }
+
+                        for dev in pendingDevices {
+                            let devTag = "\(dev.userId)|\(dev.deviceId)"
+                            var olmSess = strongSelf.olmSessionsByCurve[dev.curve25519Key]
+                            if olmSess == nil {
+                                guard let otk = claimedOTKs[devTag] else {
+                                    continue
+                                }
+                                olmSess = dev.curve25519Key.withCString { cPtr in
+                                    otk.withCString { otkPtr in
+                                        olm_bridge_create_outbound_session(acct, cPtr, otkPtr)
+                                    }
+                                }
+                                if let created = olmSess {
+                                    strongSelf.olmSessionsByCurve[dev.curve25519Key] = created
+                                }
+                            }
+                            guard let activeOlmSess = olmSess else {
+                                continue
+                            }
+
+                            var perRecipientEvent = roomKeyEvent
+                            perRecipientEvent["recipient"] = dev.userId
+                            perRecipientEvent["recipient_keys"] = ["ed25519": dev.ed25519Key]
+                            perRecipientEvent["keys"] = ["ed25519": strongSelf.identityEd25519]
+
+                            guard let roomKeyJSON = SafeJSON.encode(perRecipientEvent) else {
+                                continue
+                            }
+
+                            var outMsgType: Int32 = 0
+                            let encPtr: UnsafeMutablePointer<CChar>? = roomKeyJSON.withCString { rkPtr in
+                                olm_bridge_encrypt_olm(activeOlmSess, rkPtr, &outMsgType)
+                            }
+                            guard let validEnc = encPtr else {
+                                continue
+                            }
+                            let encBody = String(cString: validEnc)
+                            olm_bridge_free_string(validEnc)
+
+                            var userDict = toDeviceMessages[dev.userId] ?? [:]
+                            userDict[dev.deviceId] = [
+                                "algorithm": "m.olm.v1.curve25519-aes-sha2",
+                                "sender_key": strongSelf.identityCurve25519,
+                                "ciphertext": [
+                                    dev.curve25519Key: [
+                                        "type": Int(outMsgType),
+                                        "body": encBody
+                                    ]
+                                ]
+                            ]
+                            toDeviceMessages[dev.userId] = userDict
+                            alreadyShared.insert(devTag)
+                        }
+                        strongSelf.sharedDevicesByRoom[roomId] = alreadyShared
+                        strongSelf.lock.unlock()
+
+                        if toDeviceMessages.isEmpty {
+                            finishEncryptAndReturn()
+                            return
+                        }
+
+                        MatrixClient.shared.sendToDeviceEncrypted(messages: toDeviceMessages) { _ in
+                            finishEncryptAndReturn()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func getOrCreateOutboundSessionLocked(roomId: String) -> UnsafeMutableRawPointer? {
+        if let existing = outboundSessions[roomId] {
+            return existing
+        }
+        guard let created = olm_bridge_outbound_group_create() else {
+            return nil
+        }
+        outboundSessions[roomId] = created
+        return created
+    }
+}
