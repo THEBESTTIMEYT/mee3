@@ -88,8 +88,7 @@ enum MatrixClientError: Error {
         case .network(let code, let message):
             return "Network error (\(code)): \(message)"
         case .http(let status, let body):
-            if let data = body.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+            if let obj = SafeJSON.parseObject(body),
                let errMsg = obj["error"] as? String {
                 return "HTTP \(status): \(errMsg)"
             }

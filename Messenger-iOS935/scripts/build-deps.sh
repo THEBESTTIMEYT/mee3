@@ -21,6 +21,20 @@ AR_BIN="$(xcrun -f ar)"
 RANLIB_BIN="$(xcrun -f ranlib)"
 COMMON_CFLAGS="-arch armv7 -isysroot ${SDK_PATH} -miphoneos-version-min=9.0 -Os"
 
+# Detect Xcode 15/16 legacy linker flag for 32-bit armv7 compatibility
+LD_CLASSIC_FLAG=""
+TMP_DIR="$(mktemp -d)"
+printf 'int main(void){return 0;}\n' > "${TMP_DIR}/probe.c"
+if "${CC_BIN}" -arch armv7 -isysroot "${SDK_PATH}" -miphoneos-version-min=9.0 -Wl,-ld_classic "${TMP_DIR}/probe.c" -o "${TMP_DIR}/probe" >/dev/null 2>&1; then
+  LD_CLASSIC_FLAG="-Wl,-ld_classic"
+  echo "==> Detected ld_classic support; enabling -Wl,-ld_classic for armv7 linking"
+else
+  echo "==> ld_classic not available/needed; using default linker"
+fi
+rm -rf "${TMP_DIR}"
+
+COMMON_LDFLAGS="-arch armv7 -isysroot ${SDK_PATH} -miphoneos-version-min=9.0 ${LD_CLASSIC_FLAG}"
+
 # 1. OpenSSL 3.x (static, ARMv7, no-asm for clean cross-compile)
 if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
   echo "==> Building OpenSSL ${OPENSSL_VERSION} for armv7-apple-ios9.0..."
@@ -33,18 +47,46 @@ if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
   export CROSS_TOP="$(dirname "$(dirname "${SDK_PATH}")")"
   export CROSS_SDK="$(basename "${SDK_PATH}")"
   export CC="${CC_BIN} ${COMMON_CFLAGS}"
+  export AR="${AR_BIN}"
+  export RANLIB="${RANLIB_BIN}"
+  unset CFLAGS CXXFLAGS LDFLAGS LIBS CPPFLAGS || true
   ./Configure iphoneos-cross \
     no-shared \
     no-asm \
+    no-async \
     no-tests \
     no-dso \
     no-ui-console \
     no-engine \
+    --libdir=lib \
     --prefix="${PREFIX}" \
     --openssldir="${PREFIX}/ssl"
   make -j"$(sysctl -n hw.ncpu)" build_libs
   make install_dev
 fi
+
+echo "==> Verifying OpenSSL static archives..."
+lipo -info "${PREFIX}/lib/libcrypto.a" || file "${PREFIX}/lib/libcrypto.a"
+lipo -info "${PREFIX}/lib/libssl.a" || file "${PREFIX}/lib/libssl.a"
+if ! nm -g "${PREFIX}/lib/libcrypto.a" 2>/dev/null | grep -q "HMAC_Update"; then
+  echo "::error::HMAC_Update symbol not found in ${PREFIX}/lib/libcrypto.a"
+  exit 1
+fi
+
+# Verify a real armv7 link test against libcrypto.a before running curl configure
+TMP_SSL="$(mktemp -d)"
+cat > "${TMP_SSL}/ssl_probe.c" <<'EOF'
+#include <openssl/hmac.h>
+int main(void) { return HMAC_Update(0, 0, 0); }
+EOF
+if ! "${CC_BIN}" ${COMMON_CFLAGS} -I"${PREFIX}/include" "${TMP_SSL}/ssl_probe.c" \
+  ${COMMON_LDFLAGS} -L"${PREFIX}/lib" -lssl -lcrypto -ldl -lpthread -o "${TMP_SSL}/ssl_probe"; then
+  echo "::error::OpenSSL armv7 link probe failed! Showing compiler/linker error above."
+  rm -rf "${TMP_SSL}"
+  exit 1
+fi
+rm -rf "${TMP_SSL}"
+echo "==> OpenSSL armv7 link probe passed!"
 
 # 2. libcurl (static, linked against our OpenSSL 3.x)
 if [ ! -f "${PREFIX}/lib/libcurl.a" ]; then
@@ -59,9 +101,12 @@ if [ ! -f "${PREFIX}/lib/libcurl.a" ]; then
   export AR="${AR_BIN}"
   export RANLIB="${RANLIB_BIN}"
   export CFLAGS="${COMMON_CFLAGS} -I${PREFIX}/include"
-  export LDFLAGS="-arch armv7 -isysroot ${SDK_PATH} -miphoneos-version-min=9.0 -L${PREFIX}/lib"
-  export LIBS="-lssl -lcrypto"
-  ./configure \
+  export CPPFLAGS="${COMMON_CFLAGS} -I${PREFIX}/include"
+  export LDFLAGS="${COMMON_LDFLAGS} -L${PREFIX}/lib"
+  export LIBS="-ldl -lpthread -lz"
+  export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
+  export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+  if ! ./configure \
     --host=arm-apple-darwin \
     --prefix="${PREFIX}" \
     --enable-static \
@@ -90,7 +135,11 @@ if [ ! -f "${PREFIX}/lib/libcurl.a" ]; then
     --disable-mqtt \
     --disable-manual \
     --disable-docs \
-    --disable-threaded-resolver
+    --disable-threaded-resolver; then
+    echo "::error::libcurl configure failed. Last 120 lines of config.log:"
+    tail -n 120 config.log || true
+    exit 1
+  fi
   make -j"$(sysctl -n hw.ncpu)"
   make install
 fi
@@ -105,15 +154,18 @@ if [ ! -f "${PREFIX}/lib/libolm.a" ]; then
   mkdir -p "olm-${OLM_VERSION}/build-armv7"
   cd "olm-${OLM_VERSION}/build-armv7"
   cmake .. \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
     -DCMAKE_OSX_ARCHITECTURES=armv7 \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=9.0 \
     -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
     -DCMAKE_C_COMPILER="${CC_BIN}" \
     -DCMAKE_CXX_COMPILER="${CXX_BIN}" \
     -DCMAKE_C_FLAGS="${COMMON_CFLAGS}" \
     -DCMAKE_CXX_FLAGS="${COMMON_CFLAGS} -stdlib=libc++" \
+    -DCMAKE_EXE_LINKER_FLAGS="${LD_CLASSIC_FLAG}" \
     -DBUILD_SHARED_LIBS=OFF \
     -DOLM_TESTS=OFF
   cmake --build . -j"$(sysctl -n hw.ncpu)"

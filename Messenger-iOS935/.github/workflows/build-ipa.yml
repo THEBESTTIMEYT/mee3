@@ -67,29 +67,29 @@ jobs:
 
       - name: Fetch iPhoneOS13.5.sdk from theos/sdks
         run: |
-          mkdir -p "${PWD}/build/sdks"
+          mkdir -p "${PWD}/build/SDKs"
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
-          cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${PWD}/build/sdks/${SDK_VERSION}"
+          cp -R "/tmp/theos-sdks/${SDK_VERSION}" "${PWD}/build/SDKs/${SDK_VERSION}"
           rm -rf /tmp/theos-sdks
-          ls -la "${PWD}/build/sdks/${SDK_VERSION}"
+          ls -la "${PWD}/build/SDKs/${SDK_VERSION}"
 
       - name: Cache static ARMv7 dependencies (OpenSSL 3.x, libcurl, libolm 3.2.15)
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: deps/prefix
-          key: ios935-armv7-openssl3015-curl891-olm3215-v1
+          key: ios935-armv7-openssl3015-curl891-olm3215-v2
 
       - name: Build static ARMv7 dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/build-deps.sh
-          ./scripts/build-deps.sh "${PWD}/build/sdks/${SDK_VERSION}"
+          ./scripts/build-deps.sh "${PWD}/build/SDKs/${SDK_VERSION}"
 
       - name: Compile C compatibility & crypto bridges (armv7-apple-ios9.0)
         run: |
           mkdir -p build/obj
-          SDK="${PWD}/build/sdks/${SDK_VERSION}"
+          SDK="${PWD}/build/SDKs/${SDK_VERSION}"
           PREFIX="${PWD}/deps/prefix"
           CC="$(xcrun -f clang)"
           CFLAGS="-arch armv7 -isysroot ${SDK} -miphoneos-version-min=9.0 -Os -I${PWD}/CBridge -I${PREFIX}/include"
@@ -102,10 +102,27 @@ jobs:
       - name: Compile & Link Swift 5.1.5 App Binary (armv7-apple-ios9.0)
         run: |
           mkdir -p build/out
-          SDK="${PWD}/build/sdks/${SDK_VERSION}"
+          SDK="${PWD}/build/SDKs/${SDK_VERSION}"
           PREFIX="${PWD}/deps/prefix"
           SWIFTC="${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc"
           SWIFT_LIBS="${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos"
+
+          if [ ! -f "${SWIFT_LIBS}/libswiftCore.dylib" ]; then
+            echo "::error::Swift 5.1.5 iphoneos runtime not found at ${SWIFT_LIBS}"
+            ls -la "${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/" || true
+            exit 1
+          fi
+          lipo -info "${SWIFT_LIBS}/libswiftCore.dylib" || file "${SWIFT_LIBS}/libswiftCore.dylib"
+
+          EXTRA_LINK_FLAGS=""
+          CC="$(xcrun -f clang)"
+          TMP_P="$(mktemp -d)"
+          printf 'int main(void){return 0;}\n' > "${TMP_P}/p.c"
+          if "${CC}" -arch armv7 -isysroot "${SDK}" -miphoneos-version-min=9.0 -Wl,-ld_classic "${TMP_P}/p.c" -o "${TMP_P}/p" >/dev/null 2>&1; then
+            EXTRA_LINK_FLAGS="-Xlinker -ld_classic"
+            echo "==> Passing -Xlinker -ld_classic to swiftc"
+          fi
+          rm -rf "${TMP_P}"
 
           "${SWIFTC}" \
             -swift-version 5 \
@@ -132,6 +149,7 @@ jobs:
             -framework Security \
             -lc++ \
             -lz \
+            ${EXTRA_LINK_FLAGS} \
             -Xlinker -rpath -Xlinker @executable_path/Frameworks \
             -o build/out/Messenger
 

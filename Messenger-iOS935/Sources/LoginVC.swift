@@ -204,7 +204,7 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
         if view.bounds.width < 410.0 {
             let maxW = view.bounds.width - (minPadding * 2.0)
             for sub in [homeserverLabel, homeserverField, usernameLabel, usernameField, secretLabel, secretField, hintLabel, loginButton, statusLabel] {
-                for constraint in contentView.constraints {
+                for constraint in sub.constraints {
                     if constraint.firstItem as? UIView === sub && constraint.firstAttribute == .width {
                         constraint.constant = maxW
                     }

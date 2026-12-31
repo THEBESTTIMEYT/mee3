@@ -74,7 +74,7 @@ jobs:
           path: |
             deps/prefix
             Messenger-iOS935/deps/prefix
-          key: ios935-armv7-openssl3015-curl891-olm3215-v1
+          key: ios935-armv7-openssl3015-curl891-olm3215-v2
 
       - name: Build static ARMv7 dependencies
         if: steps.cache-deps.outputs.cache-hit != 'true'
@@ -106,6 +106,23 @@ jobs:
           SWIFTC="${SWIFT_TOOLCHAIN_DIR}/usr/bin/swiftc"
           SWIFT_LIBS="${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/iphoneos"
 
+          if [ ! -f "${SWIFT_LIBS}/libswiftCore.dylib" ]; then
+            echo "::error::Swift 5.1.5 iphoneos runtime not found at ${SWIFT_LIBS}"
+            ls -la "${SWIFT_TOOLCHAIN_DIR}/usr/lib/swift/" || true
+            exit 1
+          fi
+          lipo -info "${SWIFT_LIBS}/libswiftCore.dylib" || file "${SWIFT_LIBS}/libswiftCore.dylib"
+
+          EXTRA_LINK_FLAGS=""
+          CC="$(xcrun -f clang)"
+          TMP_P="$(mktemp -d)"
+          printf 'int main(void){return 0;}\n' > "${TMP_P}/p.c"
+          if "${CC}" -arch armv7 -isysroot "${SDK}" -miphoneos-version-min=9.0 -Wl,-ld_classic "${TMP_P}/p.c" -o "${TMP_P}/p" >/dev/null 2>&1; then
+            EXTRA_LINK_FLAGS="-Xlinker -ld_classic"
+            echo "==> Passing -Xlinker -ld_classic to swiftc"
+          fi
+          rm -rf "${TMP_P}"
+
           "${SWIFTC}" \
             -swift-version 5 \
             -O \
@@ -131,6 +148,7 @@ jobs:
             -framework Security \
             -lc++ \
             -lz \
+            ${EXTRA_LINK_FLAGS} \
             -Xlinker -rpath -Xlinker @executable_path/Frameworks \
             -o build/out/Messenger
 

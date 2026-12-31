@@ -195,9 +195,12 @@ final class E2EEManager {
         }
 
         MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: payload) { [weak self] result in
+            guard let strongSelf = self else {
+                return
+            }
             if case .success = result {
-                self?.defaults.set(true, forKey: self?.uploadedKeysFlag ?? "")
-                self?.defaults.synchronize()
+                strongSelf.defaults.set(true, forKey: strongSelf.uploadedKeysFlag)
+                strongSelf.defaults.synchronize()
             }
         }
     }
