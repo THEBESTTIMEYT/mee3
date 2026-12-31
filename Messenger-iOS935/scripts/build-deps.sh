@@ -161,8 +161,27 @@ if [ ! -f "${PREFIX}/lib/libolm.a" ]; then
   if [ ! -d "olm-${OLM_VERSION}" ]; then
     git clone --depth 1 --branch "${OLM_VERSION}" https://gitlab.matrix.org/matrix-org/olm.git "olm-${OLM_VERSION}"
   fi
+  rm -rf "olm-${OLM_VERSION}/build-armv7"
   mkdir -p "olm-${OLM_VERSION}/build-armv7"
   cd "olm-${OLM_VERSION}/build-armv7"
+
+  LIBCPP_INC=""
+  TOOLCHAIN_CXX_INC="$(dirname "$(dirname "${CXX_BIN}")")/include/c++/v1"
+  IPHONE_SDK_CXX_INC="$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)/usr/include/c++/v1"
+  MACOS_SDK_CXX_INC="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)/usr/include/c++/v1"
+  for candidate in "${SDK_PATH}/usr/include/c++/v1" "${TOOLCHAIN_CXX_INC}" "${IPHONE_SDK_CXX_INC}" "${MACOS_SDK_CXX_INC}"; do
+    if [ -f "${candidate}/cstddef" ]; then
+      LIBCPP_INC="${candidate}"
+      break
+    fi
+  done
+  if [ -z "${LIBCPP_INC}" ]; then
+    echo "::error::Could not locate libc++ headers (cstddef) in SDK or Xcode toolchain"
+    exit 1
+  fi
+  echo "==> Using libc++ headers from: ${LIBCPP_INC}"
+
+  OLM_CXX_FLAGS="${COMMON_CFLAGS} -stdlib=libc++ -isystem ${LIBCPP_INC}"
   cmake .. \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_SYSTEM_NAME=iOS \
@@ -174,7 +193,7 @@ if [ ! -f "${PREFIX}/lib/libolm.a" ]; then
     -DCMAKE_C_COMPILER="${CC_BIN}" \
     -DCMAKE_CXX_COMPILER="${CXX_BIN}" \
     -DCMAKE_C_FLAGS="${COMMON_CFLAGS}" \
-    -DCMAKE_CXX_FLAGS="${COMMON_CFLAGS} -stdlib=libc++" \
+    -DCMAKE_CXX_FLAGS="${OLM_CXX_FLAGS}" \
     -DCMAKE_EXE_LINKER_FLAGS="${LD_CLASSIC_FLAG}" \
     -DBUILD_SHARED_LIBS=OFF \
     -DOLM_TESTS=OFF
