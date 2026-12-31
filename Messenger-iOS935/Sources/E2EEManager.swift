@@ -537,10 +537,23 @@ final class E2EEManager {
             guard let strongSelf = self else {
                 return
             }
-            var targetUsers = [session.userId]
+            var targetUserSet = Set<String>()
+            targetUserSet.insert(session.userId)
             if case .success(let members) = membersResult {
-                targetUsers = members
+                for m in members {
+                    targetUserSet.insert(m)
+                }
+            } else {
+                let cached = MatrixClient.shared.cachedMemberIds(in: roomId)
+                for m in cached {
+                    targetUserSet.insert(m)
+                }
+                if targetUserSet.count <= 1 {
+                    completion(.failure(.crypto(message: "Could not load room members to share encryption keys with bridge bot.")))
+                    return
+                }
             }
+            let targetUsers = Array(targetUserSet)
 
             MatrixClient.shared.queryDeviceKeys(userIds: targetUsers) { queryResult in
                 switch queryResult {
@@ -549,7 +562,7 @@ final class E2EEManager {
                 case .success(let devices):
                     // Determine which recipient devices have not yet received this Megolm session key.
                     strongSelf.lock.lock()
-                    var alreadyShared = strongSelf.sharedDevicesByRoom[roomId] ?? Set<String>()
+                    let alreadyShared = strongSelf.sharedDevicesByRoom[roomId] ?? Set<String>()
                     let pendingDevices = devices.filter { dev in
                         if dev.userId == session.userId && dev.deviceId == session.deviceId {
                             return false
@@ -610,6 +623,7 @@ final class E2EEManager {
                         }
 
                         var toDeviceMessages = [String: [String: [String: Any]]]()
+                        var newlySharedTags = [String]()
                         let roomKeyEvent: [String: Any] = [
                             "type": "m.room_key",
                             "sender": session.userId,
@@ -626,7 +640,7 @@ final class E2EEManager {
                         strongSelf.lock.lock()
                         guard let acct = strongSelf.accountHandle else {
                             strongSelf.lock.unlock()
-                            finishEncryptAndReturn()
+                            completion(.failure(.crypto(message: "Olm account unavailable.")))
                             return
                         }
 
@@ -681,18 +695,34 @@ final class E2EEManager {
                                 ]
                             ]
                             toDeviceMessages[dev.userId] = userDict
-                            alreadyShared.insert(devTag)
+                            newlySharedTags.append(devTag)
                         }
-                        strongSelf.sharedDevicesByRoom[roomId] = alreadyShared
                         strongSelf.lock.unlock()
 
                         if toDeviceMessages.isEmpty {
-                            finishEncryptAndReturn()
+                            // If we already shared with at least one device previously, continue sending.
+                            if !alreadyShared.isEmpty {
+                                finishEncryptAndReturn()
+                            } else {
+                                completion(.failure(.crypto(message: "Failed to claim one-time keys for room devices.")))
+                            }
                             return
                         }
 
-                        MatrixClient.shared.sendToDeviceEncrypted(messages: toDeviceMessages) { _ in
-                            finishEncryptAndReturn()
+                        MatrixClient.shared.sendToDeviceEncrypted(messages: toDeviceMessages) { sendToDevResult in
+                            switch sendToDevResult {
+                            case .failure(let err):
+                                completion(.failure(err))
+                            case .success:
+                                strongSelf.lock.lock()
+                                var updatedSet = strongSelf.sharedDevicesByRoom[roomId] ?? Set<String>()
+                                for tag in newlySharedTags {
+                                    updatedSet.insert(tag)
+                                }
+                                strongSelf.sharedDevicesByRoom[roomId] = updatedSet
+                                strongSelf.lock.unlock()
+                                finishEncryptAndReturn()
+                            }
                         }
                     }
                 }

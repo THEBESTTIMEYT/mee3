@@ -40,6 +40,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
         setupTimeline()
         setupComposer()
         scrollToBottom(animated: false)
+        loadRoomDetailsAndHistory()
 
         NotificationCenter.default.addObserver(
             self,
@@ -168,12 +169,55 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
         ])
     }
 
+    private func loadRoomDetailsAndHistory() {
+        let rid = room.roomId
+        if room.displayName.hasPrefix("!") || room.avatarMxcUrl == nil {
+            MatrixClient.shared.fetchRoomMetadataRaw(roomId: rid) { [weak self] updated in
+                guard let strongSelf = self, let validRoom = updated else {
+                    return
+                }
+                strongSelf.room.displayName = validRoom.displayName
+                strongSelf.room.isEncrypted = validRoom.isEncrypted
+                strongSelf.room.avatarMxcUrl = validRoom.avatarMxcUrl
+                strongSelf.title = validRoom.displayName
+                strongSelf.encryptionLabel.textColor = validRoom.isEncrypted ? Theme.success : Theme.textSecondary
+                strongSelf.encryptionLabel.text = validRoom.isEncrypted
+                    ? "End-to-end encrypted (Megolm v1 · outbound enabled)"
+                    : "Unencrypted Matrix room"
+            }
+        }
+        MatrixClient.shared.fetchRoomMessages(roomId: rid, limit: 40) { [weak self] result in
+            guard let strongSelf = self else {
+                return
+            }
+            if case .success(let updatedRoom) = result {
+                let wasEmpty = strongSelf.room.messages.isEmpty
+                strongSelf.room = updatedRoom
+                strongSelf.title = updatedRoom.displayName
+                strongSelf.tableView.reloadData()
+                if wasEmpty || !updatedRoom.messages.isEmpty {
+                    strongSelf.scrollToBottom(animated: !wasEmpty)
+                }
+            }
+        }
+    }
+
     @objc private func refreshFromCache() {
         if let updated = MatrixClient.shared.room(for: room.roomId) {
             let oldCount = room.messages.count
+            // Preserve in-flight local optimistic bubbles that haven't arrived via sync yet.
+            let pendingLocal = room.messages.filter { $0.eventId.hasPrefix("local_") && $0.sendState != .sent }
             room = updated
+            if !pendingLocal.isEmpty {
+                for localMsg in pendingLocal {
+                    if !room.messages.contains(where: { $0.body == localMsg.body && $0.isOutgoing }) {
+                        room.messages.append(localMsg)
+                    }
+                }
+            }
+            title = room.displayName
             tableView.reloadData()
-            if updated.messages.count > oldCount {
+            if room.messages.count > oldCount {
                 scrollToBottom(animated: true)
             }
         }
@@ -183,6 +227,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
         let updatedMessages = MatrixClient.shared.retryDecryptMessages(in: room.roomId)
         room.messages = updatedMessages
         tableView.reloadData()
+        loadRoomDetailsAndHistory()
     }
 
     @objc private func handleSendTapped() {
@@ -227,25 +272,40 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
             strongSelf.sendButton.alpha = 1.0
 
             switch result {
-            case .success:
-                strongSelf.markLocalMessage(tempId: tempId, state: .sent)
+            case .success(let eventId):
+                strongSelf.markLocalMessage(tempId: tempId, state: .sent, realEventId: eventId)
+                MatrixClient.shared.updateLocalMessageEventId(roomId: strongSelf.room.roomId, localTempId: tempId, realEventId: eventId, state: .sent)
                 strongSelf.encryptionLabel.textColor = strongSelf.room.isEncrypted ? Theme.success : Theme.textSecondary
                 strongSelf.encryptionLabel.text = strongSelf.room.isEncrypted
                     ? "End-to-end encrypted (Megolm v1 · outbound enabled)"
                     : "Unencrypted Matrix room"
             case .failure(let err):
-                strongSelf.markLocalMessage(tempId: tempId, state: .failed)
+                strongSelf.markLocalMessage(tempId: tempId, state: .failed, realEventId: nil)
                 strongSelf.encryptionLabel.textColor = Theme.danger
                 strongSelf.encryptionLabel.text = err.readableMessage
             }
         }
     }
 
-    private func markLocalMessage(tempId: String, state: MessageSendState) {
+    private func markLocalMessage(tempId: String, state: MessageSendState, realEventId: String?) {
         var idx = 0
         while idx < room.messages.count {
             if room.messages[idx].eventId == tempId {
-                room.messages[idx].sendState = state
+                let old = room.messages[idx]
+                room.messages[idx] = MatrixMessage(
+                    eventId: realEventId ?? old.eventId,
+                    roomId: old.roomId,
+                    sender: old.sender,
+                    senderDisplayName: old.senderDisplayName,
+                    timestampMs: old.timestampMs,
+                    body: old.body,
+                    isEncrypted: old.isEncrypted,
+                    isDecrypted: old.isDecrypted,
+                    decryptionError: old.decryptionError,
+                    isOutgoing: old.isOutgoing,
+                    sendState: state,
+                    rawEvent: old.rawEvent
+                )
                 break
             }
             idx += 1
@@ -392,7 +452,12 @@ private final class MessageBubbleCell: UITableViewCell {
             switch message.sendState {
             case .sending: parts.append("Sending...")
             case .sent: parts.append("Sent")
-            case .failed: parts.append("Failed")
+            case .failed:
+                if let errText = message.decryptionError, !errText.isEmpty {
+                    parts.append("Failed: \(errText)")
+                } else {
+                    parts.append("Failed")
+                }
             }
         }
         metaLabel.text = parts.joined(separator: " · ")

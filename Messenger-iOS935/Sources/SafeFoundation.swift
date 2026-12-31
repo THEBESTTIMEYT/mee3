@@ -227,11 +227,20 @@ final class SessionStore {
     private let sessionKey = "com.messenger.ios9.matrix_session"
     private let rtlKey = "com.messenger.ios9.prefer_rtl"
     private let syncTokenKey = "com.messenger.ios9.sync_next_batch"
+    private let syncSchemaVersionKey = "com.messenger.ios9.sync_schema_version"
+    private let currentSyncSchemaVersion = 2
     private let txnCounterKey = "com.messenger.ios9.txn_counter"
     private let recoveryKeyKey = "com.messenger.ios9.recovery_key_4s"
     private let roomSummariesKey = "com.messenger.ios9.room_summaries"
 
-    private init() {}
+    private init() {
+        // One-time reset of stale next_batch from older builds so all personal & group rooms resync cleanly.
+        if defaults.integer(forKey: syncSchemaVersionKey) < currentSyncSchemaVersion {
+            defaults.removeObject(forKey: syncTokenKey)
+            defaults.set(currentSyncSchemaVersion, forKey: syncSchemaVersionKey)
+            defaults.synchronize()
+        }
+    }
 
     func saveSession(_ session: MatrixSession) {
         defaults.set(session.toDictionary(), forKey: sessionKey)
@@ -277,6 +286,12 @@ final class SessionStore {
 
     func saveNextBatch(_ token: String) {
         defaults.set(token, forKey: syncTokenKey)
+        defaults.set(currentSyncSchemaVersion, forKey: syncSchemaVersionKey)
+    }
+
+    func clearNextBatch() {
+        defaults.removeObject(forKey: syncTokenKey)
+        defaults.synchronize()
     }
 
     func loadNextBatch() -> String? {

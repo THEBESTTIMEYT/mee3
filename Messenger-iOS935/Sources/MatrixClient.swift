@@ -250,7 +250,7 @@ final class MatrixClient {
             query["timeout"] = "\(timeoutMs)"
         } else {
             isInitialSync = true
-            // Use timeout=0 on initial sync so Beeper returns right away instead of hanging 12-48s.
+            // Use timeout=0 on initial sync so Beeper returns right away instead of hanging.
             query["timeout"] = "0"
             let initialFilter: [String: Any] = [
                 "presence": ["types": [String]()],
@@ -258,7 +258,7 @@ final class MatrixClient {
                 "room": [
                     "ephemeral": ["types": [String]()],
                     "account_data": ["types": [String]()],
-                    "timeline": ["limit": 20],
+                    "timeline": ["limit": 25],
                     "state": ["lazy_load_members": true]
                 ]
             ]
@@ -389,6 +389,233 @@ final class MatrixClient {
         let found = roomCache[roomId]
         cacheLock.unlock()
         return found
+    }
+
+    func cachedMemberIds(in roomId: String) -> [String] {
+        cacheLock.lock()
+        let ids = roomCache[roomId].map { Array($0.memberNames.keys) } ?? []
+        cacheLock.unlock()
+        return ids
+    }
+
+    func ensureAllJoinedRoomsLoaded(completion: @escaping ([MatrixRoom]) -> Void) {
+        performRequest(method: "GET", path: "/_matrix/client/v3/joined_rooms", timeoutSeconds: 30) { [weak self] result in
+            guard let strongSelf = self else {
+                completion([])
+                return
+            }
+            if case .success(let json) = result,
+               let roomIds = json["joined_rooms"] as? [String] {
+                strongSelf.cacheLock.lock()
+                for rid in roomIds {
+                    if strongSelf.roomCache[rid] == nil {
+                        strongSelf.roomCache[rid] = MatrixRoom(
+                            roomId: rid,
+                            displayName: rid,
+                            hasExplicitName: false,
+                            lastMessagePreview: "",
+                            lastTimestampMs: 0,
+                            unreadCount: 0,
+                            isEncrypted: false,
+                            isSpace: false,
+                            encryptionAlgorithm: nil,
+                            bridgeLabel: nil,
+                            avatarMxcUrl: nil,
+                            messages: [],
+                            memberNames: [:],
+                            memberAvatars: [:],
+                            heroIds: []
+                        )
+                    }
+                }
+                let sorted = strongSelf.roomCache.values
+                    .filter { !$0.isSpace }
+                    .sorted { lhs, rhs in
+                        return lhs.lastTimestampMs > rhs.lastTimestampMs
+                    }
+                strongSelf.persistRoomSummariesLocked(sorted)
+                strongSelf.cacheLock.unlock()
+                completion(sorted)
+            } else {
+                completion(strongSelf.cachedRooms())
+            }
+        }
+    }
+
+    func fetchRoomMetadataRaw(roomId: String, completion: @escaping (MatrixRoom?) -> Void) {
+        guard let activeSession = self.session else {
+            completion(nil)
+            return
+        }
+        let encoded = SafeURL.encodePathComponent(roomId)
+        let baseHS = SafeURL.normalizeHomeserver(activeSession.homeserver)
+        let token = activeSession.accessToken
+        let urlString = "\(baseHS)/_matrix/client/v3/rooms/\(encoded)/state"
+        let myUserId = activeSession.userId
+
+        workQueue.async { [weak self] in
+            var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+            let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
+                urlString.withCString { urlPtr -> Int32 in
+                    token.withCString { tokPtr -> Int32 in
+                        return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 30, &response)
+                    }
+                }
+            }
+            var bodyStr = ""
+            if let rawBody = response.body {
+                bodyStr = String(cString: rawBody)
+            }
+            let status = response.http_status
+            let curlCode = response.curl_code
+            curl_http_response_free(&response)
+
+            var updatedRoom: MatrixRoom? = nil
+            if ok == 1 && curlCode == 0 && status >= 200 && status < 300,
+               let data = bodyStr.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+               let stateEvents = parsed as? [[String: Any]],
+               let strongSelf = self {
+                strongSelf.cacheLock.lock()
+                var room = strongSelf.roomCache[roomId] ?? MatrixRoom(
+                    roomId: roomId,
+                    displayName: roomId,
+                    hasExplicitName: false,
+                    lastMessagePreview: "",
+                    lastTimestampMs: 0,
+                    unreadCount: 0,
+                    isEncrypted: false,
+                    isSpace: false,
+                    encryptionAlgorithm: nil,
+                    bridgeLabel: nil,
+                    avatarMxcUrl: nil,
+                    messages: [],
+                    memberNames: [:],
+                    memberAvatars: [:],
+                    heroIds: []
+                )
+                strongSelf.applyStateEvents(stateEvents, to: &room)
+                if room.bridgeLabel == nil {
+                    for ev in stateEvents {
+                        let sender = (ev["sender"] as? String) ?? ""
+                        if sender.contains("facebook") || sender.contains("meta") {
+                            room.bridgeLabel = "Messenger"
+                            break
+                        } else if sender.contains("whatsapp") {
+                            room.bridgeLabel = "WhatsApp"
+                            break
+                        } else if sender.contains("instagram") {
+                            room.bridgeLabel = "Instagram"
+                            break
+                        } else if sender.contains("telegram") {
+                            room.bridgeLabel = "Telegram"
+                            break
+                        }
+                    }
+                }
+                strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
+                strongSelf.roomCache[roomId] = room
+                let sorted = strongSelf.roomCache.values
+                    .filter { !$0.isSpace }
+                    .sorted { lhs, rhs in
+                        return lhs.lastTimestampMs > rhs.lastTimestampMs
+                    }
+                strongSelf.persistRoomSummariesLocked(sorted)
+                updatedRoom = room
+                strongSelf.cacheLock.unlock()
+            }
+
+            DispatchQueue.main.async {
+                completion(updatedRoom)
+            }
+        }
+    }
+
+    func fetchRoomMessages(roomId: String, limit: Int = 40, completion: @escaping (Result<MatrixRoom, MatrixClientError>) -> Void) {
+        let encoded = SafeURL.encodePathComponent(roomId)
+        let myUserId = self.session?.userId ?? ""
+        performRequest(
+            method: "GET",
+            path: "/_matrix/client/v3/rooms/\(encoded)/messages",
+            query: ["dir": "b", "limit": "\(limit)"],
+            timeoutSeconds: 45
+        ) { [weak self] result in
+            guard let strongSelf = self else {
+                completion(.failure(.notAuthenticated))
+                return
+            }
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let json):
+                let chunk = (json["chunk"] as? [[String: Any]]) ?? []
+                let stateArr = (json["state"] as? [[String: Any]]) ?? []
+                let chronological = Array(chunk.reversed())
+
+                strongSelf.cacheLock.lock()
+                var room = strongSelf.roomCache[roomId] ?? MatrixRoom(
+                    roomId: roomId,
+                    displayName: roomId,
+                    hasExplicitName: false,
+                    lastMessagePreview: "",
+                    lastTimestampMs: 0,
+                    unreadCount: 0,
+                    isEncrypted: false,
+                    isSpace: false,
+                    encryptionAlgorithm: nil,
+                    bridgeLabel: nil,
+                    avatarMxcUrl: nil,
+                    messages: [],
+                    memberNames: [:],
+                    memberAvatars: [:],
+                    heroIds: []
+                )
+                if !stateArr.isEmpty {
+                    strongSelf.applyStateEvents(stateArr, to: &room)
+                }
+                strongSelf.applyStateEvents(chronological, to: &room)
+                strongSelf.applyTimelineEvents(chronological, to: &room, myUserId: myUserId)
+                strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
+                strongSelf.roomCache[roomId] = room
+                let sorted = strongSelf.roomCache.values
+                    .filter { !$0.isSpace }
+                    .sorted { lhs, rhs in
+                        return lhs.lastTimestampMs > rhs.lastTimestampMs
+                    }
+                strongSelf.persistRoomSummariesLocked(sorted)
+                strongSelf.cacheLock.unlock()
+                completion(.success(room))
+            }
+        }
+    }
+
+    func updateLocalMessageEventId(roomId: String, localTempId: String, realEventId: String, state: MessageSendState) {
+        cacheLock.lock()
+        if var room = roomCache[roomId] {
+            var updated = [MatrixMessage]()
+            for var msg in room.messages {
+                if msg.eventId == localTempId {
+                    msg = MatrixMessage(
+                        eventId: realEventId,
+                        roomId: msg.roomId,
+                        sender: msg.sender,
+                        senderDisplayName: msg.senderDisplayName,
+                        timestampMs: msg.timestampMs,
+                        body: msg.body,
+                        isEncrypted: msg.isEncrypted,
+                        isDecrypted: msg.isDecrypted,
+                        decryptionError: msg.decryptionError,
+                        isOutgoing: msg.isOutgoing,
+                        sendState: state,
+                        rawEvent: msg.rawEvent
+                    )
+                }
+                updated.append(msg)
+            }
+            room.messages = updated
+            roomCache[roomId] = room
+        }
+        cacheLock.unlock()
     }
 
     func retryDecryptMessages(in roomId: String) -> [MatrixMessage] {
@@ -746,6 +973,29 @@ final class MatrixClient {
                     room.lastTimestampMs = ts
                     room.lastMessagePreview = "Encrypted message"
                 }
+            } else if type == "com.beeper.message_send_status" {
+                guard let content = ev["content"] as? [String: Any],
+                      let relates = content["m.relates_to"] as? [String: Any],
+                      let targetEventId = relates["event_id"] as? String,
+                      let status = content["status"] as? String else {
+                    continue
+                }
+                let reason = (content["message"] as? String) ?? (content["reason"] as? String) ?? status
+                let upper = status.uppercased()
+                var idx = 0
+                while idx < room.messages.count {
+                    if room.messages[idx].eventId == targetEventId {
+                        if upper.contains("FAIL") {
+                            room.messages[idx].sendState = .failed
+                            room.messages[idx].decryptionError = reason
+                        } else if upper.contains("SUCCESS") {
+                            room.messages[idx].sendState = .sent
+                            room.messages[idx].decryptionError = nil
+                        }
+                        break
+                    }
+                    idx += 1
+                }
             }
         }
 
@@ -840,13 +1090,14 @@ final class MatrixClient {
             deviceKeysReq[uid] = [String]()
         }
         let payload: [String: Any] = [
-            "device_keys": deviceKeysReq
+            "device_keys": deviceKeysReq,
+            "timeout": 10000
         ]
         guard let body = SafeJSON.encode(payload) else {
             completion(.failure(.invalidJSON))
             return
         }
-        performRequest(method: "POST", path: "/_matrix/client/v3/keys/query", bodyJSON: body) { result in
+        performRequest(method: "POST", path: "/_matrix/client/v3/keys/query", bodyJSON: body, timeoutSeconds: 30) { result in
             switch result {
             case .failure(let err):
                 completion(.failure(err))
@@ -887,13 +1138,14 @@ final class MatrixClient {
             claimMap[dev.userId] = userEntry
         }
         let payload: [String: Any] = [
-            "one_time_keys": claimMap
+            "one_time_keys": claimMap,
+            "timeout": 10000
         ]
         guard let body = SafeJSON.encode(payload) else {
             completion(.failure(.invalidJSON))
             return
         }
-        performRequest(method: "POST", path: "/_matrix/client/v3/keys/claim", bodyJSON: body) { result in
+        performRequest(method: "POST", path: "/_matrix/client/v3/keys/claim", bodyJSON: body, timeoutSeconds: 30) { result in
             switch result {
             case .failure(let err):
                 completion(.failure(err))

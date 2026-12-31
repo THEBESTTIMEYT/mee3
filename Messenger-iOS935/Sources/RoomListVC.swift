@@ -10,6 +10,8 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     private var filteredRooms: [MatrixRoom] = []
     private var isSyncing = false
     private var syncTimer: Timer?
+    private var requestedMetadataRooms = Set<String>()
+    private var checkedJoinedRooms = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -38,6 +40,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         allRooms = MatrixClient.shared.cachedRooms()
         applyFilter(query: "")
         triggerSync()
+        fetchJoinedRoomsIfNeeded()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -112,7 +115,54 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     }
 
     @objc private func handleRefresh() {
+        // Pull-to-refresh fetches missing room list/names and forces a fresh sync.
+        checkedJoinedRooms = false
+        requestedMetadataRooms.removeAll()
+        if allRooms.count <= 1 {
+            SessionStore.shared.clearNextBatch()
+        }
+        fetchJoinedRoomsIfNeeded()
         triggerSync()
+    }
+
+    private func fetchJoinedRoomsIfNeeded() {
+        if checkedJoinedRooms {
+            return
+        }
+        checkedJoinedRooms = true
+        MatrixClient.shared.ensureAllJoinedRoomsLoaded { [weak self] rooms in
+            guard let strongSelf = self else {
+                return
+            }
+            if rooms.count > strongSelf.allRooms.count {
+                strongSelf.allRooms = rooms
+                strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
+            }
+            strongSelf.backfillMissingRoomMetadata()
+        }
+    }
+
+    private func backfillMissingRoomMetadata() {
+        var fetched = 0
+        for room in allRooms {
+            let needsName = room.displayName.hasPrefix("!") || room.displayName.hasPrefix("@")
+            let needsAvatar = (room.avatarMxcUrl == nil || room.avatarMxcUrl == "")
+            if (needsName || needsAvatar) && !requestedMetadataRooms.contains(room.roomId) {
+                requestedMetadataRooms.insert(room.roomId)
+                fetched += 1
+                let rid = room.roomId
+                MatrixClient.shared.fetchRoomMetadataRaw(roomId: rid) { [weak self] updated in
+                    guard let strongSelf = self, updated != nil else {
+                        return
+                    }
+                    strongSelf.allRooms = MatrixClient.shared.cachedRooms()
+                    strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
+                }
+                if fetched >= 12 {
+                    break
+                }
+            }
+        }
     }
 
     private func triggerSync() {
@@ -139,6 +189,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
                 strongSelf.title = isRTL ? "الدردشات" : "Chats"
                 strongSelf.allRooms = batch.roomsUpdated
                 strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
+                strongSelf.backfillMissingRoomMetadata()
             }
         }
     }
