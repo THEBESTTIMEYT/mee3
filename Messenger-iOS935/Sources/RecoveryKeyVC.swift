@@ -24,6 +24,22 @@ final class RecoveryKeyVC: UIViewController {
         )
 
         setupUI(isRTL: isRTL)
+
+        if let savedKey = SessionStore.shared.loadRecoveryKey(), !savedKey.isEmpty {
+            keyTextView.text = savedKey
+        }
+        let cachedCount = E2EEManager.shared.cachedKeyCount()
+        if cachedCount > 0 {
+            statusLabel.textColor = Theme.success
+            statusLabel.text = isRTL
+                ? "تم حفظ مفتاح الاسترداد · \(cachedCount) مفتاح محادثة محفوظ محلياً."
+                : "Recovery Key saved · \(cachedCount) Megolm room keys cached locally."
+        } else if let savedKey = SessionStore.shared.loadRecoveryKey(), !savedKey.isEmpty {
+            statusLabel.textColor = Theme.textSecondary
+            statusLabel.text = isRTL
+                ? "تم استرجاع المفتاح المحفوظ. اضغط استيراد لتحديث مفاتيح التشفير."
+                : "Saved key restored. Tap Import & Decrypt Keys to fetch room keys."
+        }
     }
 
     private func setupUI(isRTL: Bool) {
@@ -122,11 +138,20 @@ final class RecoveryKeyVC: UIViewController {
                 strongSelf.statusLabel.textColor = Theme.danger
                 strongSelf.statusLabel.text = err.readableMessage
             case .success(let count):
-                strongSelf.statusLabel.textColor = Theme.success
-                strongSelf.statusLabel.text = "Imported \(count) Megolm room keys successfully."
-                strongSelf.onKeysImported?()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                    strongSelf.dismiss(animated: true, completion: nil)
+                let totalCached = E2EEManager.shared.cachedKeyCount()
+                strongSelf.statusLabel.textColor = count > 0 ? Theme.success : Theme.warning
+                if count > 0 {
+                    strongSelf.statusLabel.text = isRTL
+                        ? "تم استيراد \(count) مفتاح بنجاح (الإجمالي: \(totalCached))."
+                        : "Imported \(count) Megolm room keys successfully (\(totalCached) cached)."
+                    strongSelf.onKeysImported?()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        strongSelf.dismiss(animated: true, completion: nil)
+                    }
+                } else {
+                    strongSelf.statusLabel.text = isRTL
+                        ? "تم التحقق من المفتاح لكن النسخة الاحتياطية لا تحتوي مفاتيح (0). الإجمالي المحفوظ: \(totalCached)."
+                        : "Key verified, but server returned 0 backup keys. Cached keys: \(totalCached)."
                 }
             }
         }

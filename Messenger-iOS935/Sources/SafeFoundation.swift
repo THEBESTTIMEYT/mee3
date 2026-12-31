@@ -228,6 +228,8 @@ final class SessionStore {
     private let rtlKey = "com.messenger.ios9.prefer_rtl"
     private let syncTokenKey = "com.messenger.ios9.sync_next_batch"
     private let txnCounterKey = "com.messenger.ios9.txn_counter"
+    private let recoveryKeyKey = "com.messenger.ios9.recovery_key_4s"
+    private let roomSummariesKey = "com.messenger.ios9.room_summaries"
 
     private init() {}
 
@@ -246,7 +248,31 @@ final class SessionStore {
     func clearSession() {
         defaults.removeObject(forKey: sessionKey)
         defaults.removeObject(forKey: syncTokenKey)
+        defaults.removeObject(forKey: recoveryKeyKey)
+        defaults.removeObject(forKey: roomSummariesKey)
         defaults.synchronize()
+    }
+
+    func saveRecoveryKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: recoveryKeyKey)
+        } else {
+            defaults.set(trimmed, forKey: recoveryKeyKey)
+        }
+        defaults.synchronize()
+    }
+
+    func loadRecoveryKey() -> String? {
+        return defaults.string(forKey: recoveryKeyKey)
+    }
+
+    func saveRoomSummaries(_ summaries: [[String: Any]]) {
+        defaults.set(summaries, forKey: roomSummariesKey)
+    }
+
+    func loadRoomSummaries() -> [[String: Any]] {
+        return (defaults.array(forKey: roomSummariesKey) as? [[String: Any]]) ?? []
     }
 
     func saveNextBatch(_ token: String) {

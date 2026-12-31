@@ -50,14 +50,19 @@ enum MessageSendState: Int {
 struct MatrixRoom {
     let roomId: String
     var displayName: String
+    var hasExplicitName: Bool
     var lastMessagePreview: String
     var lastTimestampMs: Int64
     var unreadCount: Int
     var isEncrypted: Bool
+    var isSpace: Bool
     var encryptionAlgorithm: String?
     var bridgeLabel: String?
+    var avatarMxcUrl: String?
     var messages: [MatrixMessage]
     var memberNames: [String: String]
+    var memberAvatars: [String: String]
+    var heroIds: [String]
 }
 
 struct DeviceKeyInfo {

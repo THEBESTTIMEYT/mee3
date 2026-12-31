@@ -308,6 +308,13 @@ final class E2EEManager {
         return SafeJSON.parseObject(jsonStr)
     }
 
+    func cachedKeyCount() -> Int {
+        lock.lock()
+        let count = inboundSessions.count
+        lock.unlock()
+        return count
+    }
+
     // MARK: - 4S Recovery Key Import & Megolm Backup Decryption
     func importRecoveryKey(
         _ recoveryKeyInput: String,
@@ -318,6 +325,9 @@ final class E2EEManager {
             completion(.failure(.crypto(message: "Recovery Key cannot be empty.")))
             return
         }
+
+        // Persist immediately so reopening the 4S Key screen never loses what the user pasted.
+        SessionStore.shared.saveRecoveryKey(cleaned)
 
         // Step 1: Decode Beeper's 48-char Base58 Recovery Key (EsTD ...) to 32-byte raw 4S key.
         var raw4SKey = [UInt8](repeating: 0, count: 32)
@@ -387,11 +397,15 @@ final class E2EEManager {
                             case .failure(let err):
                                 completion(.failure(err))
                             case .success(let keysObj):
-                                let imported = strongSelf.decryptAndStoreBackupKeys(
+                                let summary = strongSelf.decryptAndStoreBackupKeys(
                                     backupPrivKeyB64: backupPrivKeyB64,
                                     backupResponse: keysObj
                                 )
-                                completion(.success(imported))
+                                if summary.imported == 0 && summary.total > 0 {
+                                    completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them.")))
+                                } else {
+                                    completion(.success(summary.imported))
+                                }
                             }
                         }
                     }
@@ -400,11 +414,12 @@ final class E2EEManager {
         }
     }
 
-    private func decryptAndStoreBackupKeys(backupPrivKeyB64: String, backupResponse: [String: Any]) -> Int {
+    private func decryptAndStoreBackupKeys(backupPrivKeyB64: String, backupResponse: [String: Any]) -> (imported: Int, total: Int) {
         guard let roomsMap = backupResponse["rooms"] as? [String: Any] else {
-            return 0
+            return (0, 0)
         }
-        var count = 0
+        var imported = 0
+        var total = 0
         lock.lock()
         for (roomId, rawRoom) in roomsMap {
             guard let roomObj = rawRoom as? [String: Any],
@@ -412,6 +427,7 @@ final class E2EEManager {
                 continue
             }
             for (sessionId, rawSess) in sessionsMap {
+                total += 1
                 guard let sessObj = rawSess as? [String: Any],
                       let sessionData = sessObj["session_data"] as? [String: Any],
                       let ephemeral = sessionData["ephemeral"] as? String,
@@ -436,17 +452,18 @@ final class E2EEManager {
                 crypto_4s_free_string(validPlain)
 
                 guard let parsed = SafeJSON.parseObject(plainStr),
-                      let sessionKey = parsed["session_key"] as? String else {
+                      let sessionKey = parsed["session_key"] as? String,
+                      !sessionKey.isEmpty else {
                     continue
                 }
                 inboundSessions["\(roomId)|\(sessionId)"] = sessionKey
-                count += 1
+                imported += 1
             }
         }
         defaults.set(inboundSessions, forKey: inboundSessionsKey)
         defaults.synchronize()
         lock.unlock()
-        return count
+        return (imported, total)
     }
 
     // MARK: - Outbound Megolm Encryption (Send Messages in Encrypted Rooms)

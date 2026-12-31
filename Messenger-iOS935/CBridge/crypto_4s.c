@@ -193,7 +193,9 @@ cleanup:
     return ok;
 }
 
-static int verify_hmac_and_decrypt_aes_ctr(
+static int verify_hmac_and_decrypt_cipher(
+    const EVP_CIPHER *cipher,
+    size_t required_mac_len,
     const uint8_t *aes_key,
     const uint8_t *mac_key,
     const uint8_t *iv, size_t iv_len,
@@ -201,7 +203,7 @@ static int verify_hmac_and_decrypt_aes_ctr(
     const uint8_t *expected_mac, size_t expected_mac_len,
     char **out_plaintext
 ) {
-    if (iv_len != 16 || expected_mac_len != 32 || !out_plaintext) {
+    if (!cipher || iv_len != 16 || expected_mac_len != required_mac_len || required_mac_len > 32 || !out_plaintext) {
         return 0;
     }
 
@@ -210,7 +212,7 @@ static int verify_hmac_and_decrypt_aes_ctr(
     if (!HMAC(EVP_sha256(), mac_key, 32, ciphertext, ct_len, computed_mac, &computed_len)) {
         return 0;
     }
-    if (computed_len != 32 || CRYPTO_memcmp(computed_mac, expected_mac, 32) != 0) {
+    if (computed_len < required_mac_len || CRYPTO_memcmp(computed_mac, expected_mac, required_mac_len) != 0) {
         return 0;
     }
 
@@ -219,7 +221,7 @@ static int verify_hmac_and_decrypt_aes_ctr(
         return 0;
     }
 
-    uint8_t *plain = (uint8_t *)malloc(ct_len + 1);
+    uint8_t *plain = (uint8_t *)malloc(ct_len + 32);
     if (!plain) {
         EVP_CIPHER_CTX_free(ctx);
         return 0;
@@ -228,7 +230,7 @@ static int verify_hmac_and_decrypt_aes_ctr(
     int len1 = 0;
     int len2 = 0;
     int ok = 0;
-    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_ctr(), NULL, aes_key, iv) == 1 &&
+    if (EVP_DecryptInit_ex(ctx, cipher, NULL, aes_key, iv) == 1 &&
         EVP_DecryptUpdate(ctx, plain, &len1, ciphertext, (int)ct_len) == 1 &&
         EVP_DecryptFinal_ex(ctx, plain + len1, &len2) == 1) {
         plain[len1 + len2] = '\0';
@@ -272,7 +274,16 @@ char *crypto_4s_decrypt_secret(
     if (b64_decode_raw(iv_b64, &iv, &iv_len) &&
         b64_decode_raw(ciphertext_b64, &ct, &ct_len) &&
         b64_decode_raw(mac_b64, &mac, &mac_len)) {
-        verify_hmac_and_decrypt_aes_ctr(aes_key, mac_key, iv, iv_len, ct, ct_len, mac, mac_len, &plaintext);
+        /* Matrix m.secret_storage.v1.aes-hmac-sha2: AES-256-CTR + 32-byte HMAC-SHA-256 */
+        verify_hmac_and_decrypt_cipher(
+            EVP_aes_256_ctr(),
+            32,
+            aes_key, mac_key,
+            iv, iv_len,
+            ct, ct_len,
+            mac, mac_len,
+            &plaintext
+        );
     }
 
     OPENSSL_cleanse(okm, sizeof(okm));
@@ -334,8 +345,11 @@ char *crypto_4s_decrypt_backup_session(
     /* Derive 80 bytes: 32-byte AES key + 32-byte HMAC key + 16-byte IV */
     uint8_t okm[80];
     if (crypto_4s_hkdf_sha256(shared_secret, 32, NULL, 0, NULL, 0, okm, sizeof(okm))) {
-        verify_hmac_and_decrypt_aes_ctr(
-            okm,        /* AES-256-CTR key */
+        /* Matrix m.megolm_backup.v1.curve25519-aes-sha2: AES-256-CBC (PKCS#7) + first 8 bytes of HMAC-SHA-256 */
+        verify_hmac_and_decrypt_cipher(
+            EVP_aes_256_cbc(),
+            8,
+            okm,        /* AES-256-CBC key */
             okm + 32,   /* HMAC-SHA256 key */
             okm + 64,   /* IV (16 bytes)   */
             16,

@@ -120,19 +120,23 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             return
         }
         isSyncing = true
-        MatrixClient.shared.sync(timeoutMs: 12000) { [weak self] result in
+        MatrixClient.shared.sync(timeoutMs: 10000) { [weak self] result in
             guard let strongSelf = self else {
                 return
             }
             strongSelf.isSyncing = false
             strongSelf.refreshControl.endRefreshing()
+            let isRTL = SessionStore.shared.isRTLPreferred()
             switch result {
             case .failure(let err):
                 if strongSelf.allRooms.isEmpty {
                     strongSelf.emptyLabel.text = err.readableMessage
                     strongSelf.emptyLabel.isHidden = false
+                } else {
+                    strongSelf.title = isRTL ? "الدردشات (جاري الاتصال...)" : "Chats (reconnecting...)"
                 }
             case .success(let batch):
+                strongSelf.title = isRTL ? "الدردشات" : "Chats"
                 strongSelf.allRooms = batch.roomsUpdated
                 strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
             }
@@ -210,12 +214,14 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
 
 private final class RoomTableCell: UITableViewCell {
     private let avatarView = UIView()
+    private let avatarImageView = UIImageView()
     private let initialsLabel = UILabel()
     private let nameLabel = UILabel()
     private let previewLabel = UILabel()
     private let timeLabel = UILabel()
     private let metaLabel = UILabel()
     private let unreadBadge = UILabel()
+    private var currentAvatarMxc: String?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -227,9 +233,17 @@ private final class RoomTableCell: UITableViewCell {
         setup()
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        currentAvatarMxc = nil
+        avatarImageView.image = nil
+        avatarImageView.isHidden = true
+    }
+
     private func setup() {
         avatarView.translatesAutoresizingMaskIntoConstraints = false
         avatarView.layer.cornerRadius = 24.0
+        avatarView.layer.masksToBounds = true
         contentView.addSubview(avatarView)
 
         initialsLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -237,6 +251,12 @@ private final class RoomTableCell: UITableViewCell {
         initialsLabel.textColor = UIColor.white
         initialsLabel.textAlignment = .center
         avatarView.addSubview(initialsLabel)
+
+        avatarImageView.translatesAutoresizingMaskIntoConstraints = false
+        avatarImageView.contentMode = .scaleAspectFill
+        avatarImageView.clipsToBounds = true
+        avatarImageView.isHidden = true
+        avatarView.addSubview(avatarImageView)
 
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         nameLabel.font = UIFont.systemFont(ofSize: 16.0, weight: .semibold)
@@ -277,6 +297,11 @@ private final class RoomTableCell: UITableViewCell {
             initialsLabel.centerXAnchor.constraint(equalTo: avatarView.centerXAnchor),
             initialsLabel.centerYAnchor.constraint(equalTo: avatarView.centerYAnchor),
 
+            avatarImageView.topAnchor.constraint(equalTo: avatarView.topAnchor),
+            avatarImageView.leadingAnchor.constraint(equalTo: avatarView.leadingAnchor),
+            avatarImageView.trailingAnchor.constraint(equalTo: avatarView.trailingAnchor),
+            avatarImageView.bottomAnchor.constraint(equalTo: avatarView.bottomAnchor),
+
             nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12.0),
             nameLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12.0),
             nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -8.0),
@@ -301,6 +326,22 @@ private final class RoomTableCell: UITableViewCell {
     func configure(with room: MatrixRoom) {
         avatarView.backgroundColor = Theme.avatarColor(for: room.roomId)
         initialsLabel.text = Theme.initials(for: room.displayName)
+        avatarImageView.image = nil
+        avatarImageView.isHidden = true
+        currentAvatarMxc = room.avatarMxcUrl
+
+        if let mxcUrl = room.avatarMxcUrl, !mxcUrl.isEmpty {
+            MatrixClient.shared.downloadAvatar(mxcUrl: mxcUrl) { [weak self] data in
+                guard let strongSelf = self, strongSelf.currentAvatarMxc == mxcUrl else {
+                    return
+                }
+                if let imgData = data, let image = UIImage(data: imgData) {
+                    strongSelf.avatarImageView.image = image
+                    strongSelf.avatarImageView.isHidden = false
+                }
+            }
+        }
+
         nameLabel.text = room.displayName
         previewLabel.text = room.lastMessagePreview.isEmpty ? "No messages yet" : room.lastMessagePreview
         timeLabel.text = Theme.formatTime(timestampMs: room.lastTimestampMs)

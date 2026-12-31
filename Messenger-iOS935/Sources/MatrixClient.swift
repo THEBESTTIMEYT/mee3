@@ -6,12 +6,16 @@ import Foundation
 final class MatrixClient {
     static let shared = MatrixClient()
 
-    private let workQueue = DispatchQueue(label: "com.messenger.ios9.matrix_http", qos: .userInitiated)
+    private let workQueue = DispatchQueue(label: "com.messenger.ios9.matrix_http", qos: .userInitiated, attributes: .concurrent)
+    private let syncQueue = DispatchQueue(label: "com.messenger.ios9.matrix_sync", qos: .userInitiated)
     private var session: MatrixSession?
     private var roomCache: [String: MatrixRoom] = [:]
+    private let avatarCache = NSCache<NSString, NSData>()
     private let cacheLock = NSLock()
 
-    private init() {}
+    private init() {
+        avatarCache.countLimit = 80
+    }
 
     var currentSession: MatrixSession? {
         return session
@@ -20,6 +24,7 @@ final class MatrixClient {
     func configure(with newSession: MatrixSession) {
         self.session = newSession
         SessionStore.shared.saveSession(newSession)
+        restoreCachedRoomSummaries()
     }
 
     func logout() {
@@ -39,7 +44,8 @@ final class MatrixClient {
         query: [String: String]? = nil,
         bodyJSON: String? = nil,
         accessTokenOverride: String? = nil,
-        timeoutSeconds: Int32 = 35,
+        timeoutSeconds: Int32 = 45,
+        useSyncQueue: Bool = false,
         completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
     ) {
         let baseHS: String
@@ -65,7 +71,8 @@ final class MatrixClient {
             urlString += "?" + pairs.joined(separator: "&")
         }
 
-        workQueue.async {
+        let targetQueue = useSyncQueue ? syncQueue : workQueue
+        targetQueue.async {
             var response = CurlHttpResponse(
                 http_status: 0,
                 curl_code: 0,
@@ -232,18 +239,26 @@ final class MatrixClient {
 
     // MARK: - Sync Loop
     func sync(
-        timeoutMs: Int = 15000,
+        timeoutMs: Int = 10000,
         completion: @escaping (Result<SyncBatchResult, MatrixClientError>) -> Void
     ) {
-        var query: [String: String] = [
-            "timeout": "\(timeoutMs)"
-        ]
+        let isInitialSync: Bool
+        var query: [String: String] = [:]
         if let since = SessionStore.shared.loadNextBatch(), !since.isEmpty {
+            isInitialSync = false
             query["since"] = since
+            query["timeout"] = "\(timeoutMs)"
         } else {
+            isInitialSync = true
+            // Use timeout=0 on initial sync so Beeper returns right away instead of hanging 12-48s.
+            query["timeout"] = "0"
             let initialFilter: [String: Any] = [
+                "presence": ["types": [String]()],
+                "account_data": ["types": [String]()],
                 "room": [
-                    "timeline": ["limit": 30],
+                    "ephemeral": ["types": [String]()],
+                    "account_data": ["types": [String]()],
+                    "timeline": ["limit": 20],
                     "state": ["lazy_load_members": true]
                 ]
             ]
@@ -252,12 +267,13 @@ final class MatrixClient {
             }
         }
 
-        let curlTimeout = Int32((timeoutMs / 1000) + 25)
+        let curlTimeout: Int32 = isInitialSync ? 60 : Int32((timeoutMs / 1000) + 25)
         performRequest(
             method: "GET",
             path: "/_matrix/client/v3/sync",
             query: query,
-            timeoutSeconds: curlTimeout
+            timeoutSeconds: curlTimeout,
+            useSyncQueue: true
         ) { [weak self] result in
             guard let strongSelf = self else {
                 return
@@ -299,15 +315,25 @@ final class MatrixClient {
                     var room = strongSelf.roomCache[roomId] ?? MatrixRoom(
                         roomId: roomId,
                         displayName: roomId,
+                        hasExplicitName: false,
                         lastMessagePreview: "",
                         lastTimestampMs: 0,
                         unreadCount: 0,
                         isEncrypted: false,
+                        isSpace: false,
                         encryptionAlgorithm: nil,
                         bridgeLabel: strongSelf.detectBridgeLabel(roomId: roomId, roomDict: roomDict),
+                        avatarMxcUrl: nil,
                         messages: [],
-                        memberNames: [:]
+                        memberNames: [:],
+                        memberAvatars: [:],
+                        heroIds: []
                     )
+
+                    if let summaryObj = roomDict["summary"] as? [String: Any],
+                       let heroes = summaryObj["m.heroes"] as? [String] {
+                        room.heroIds = heroes
+                    }
 
                     if let stateObj = roomDict["state"] as? [String: Any],
                        let stateEvents = stateObj["events"] as? [[String: Any]] {
@@ -321,15 +347,21 @@ final class MatrixClient {
 
                     if let timelineObj = roomDict["timeline"] as? [String: Any],
                        let timelineEvents = timelineObj["events"] as? [[String: Any]] {
+                        // Also apply state events that arrived inside the timeline (e.g., name/avatar/member updates)
+                        strongSelf.applyStateEvents(timelineEvents, to: &room)
                         strongSelf.applyTimelineEvents(timelineEvents, to: &room, myUserId: myUserId)
                     }
 
+                    strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
                     strongSelf.roomCache[roomId] = room
                 }
 
-                let sortedRooms = strongSelf.roomCache.values.sorted { lhs, rhs in
-                    return lhs.lastTimestampMs > rhs.lastTimestampMs
-                }
+                let sortedRooms = strongSelf.roomCache.values
+                    .filter { !$0.isSpace }
+                    .sorted { lhs, rhs in
+                        return lhs.lastTimestampMs > rhs.lastTimestampMs
+                    }
+                strongSelf.persistRoomSummariesLocked(sortedRooms)
                 strongSelf.cacheLock.unlock()
 
                 completion(.success(SyncBatchResult(
@@ -343,9 +375,11 @@ final class MatrixClient {
 
     func cachedRooms() -> [MatrixRoom] {
         cacheLock.lock()
-        let sorted = roomCache.values.sorted { lhs, rhs in
-            return lhs.lastTimestampMs > rhs.lastTimestampMs
-        }
+        let sorted = roomCache.values
+            .filter { !$0.isSpace }
+            .sorted { lhs, rhs in
+                return lhs.lastTimestampMs > rhs.lastTimestampMs
+            }
         cacheLock.unlock()
         return sorted
     }
@@ -408,25 +442,203 @@ final class MatrixClient {
         return nil
     }
 
+    private func isBridgeBotUserId(_ userId: String) -> Bool {
+        let lower = userId.lowercased()
+        return lower.contains("bot:") ||
+            lower.contains("whatsappbot") ||
+            lower.contains("messengerbot") ||
+            lower.contains("instagrambot") ||
+            lower.contains("telegrambot") ||
+            lower.contains("beeperbot") ||
+            lower.hasPrefix("@meta:") ||
+            lower.hasPrefix("@facebookbot:")
+    }
+
     private func applyStateEvents(_ events: [[String: Any]], to room: inout MatrixRoom) {
         for ev in events {
             let type = (ev["type"] as? String) ?? ""
             let content = (ev["content"] as? [String: Any]) ?? [:]
-            if type == "m.room.name" {
-                if let name = content["name"] as? String, !name.isEmpty {
+            if type == "m.room.create" {
+                if let roomType = content["type"] as? String, roomType == "m.space" {
+                    room.isSpace = true
+                }
+            } else if type == "m.room.name" {
+                if let name = content["name"] as? String, !name.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
                     room.displayName = name
+                    room.hasExplicitName = true
+                }
+            } else if type == "m.room.canonical_alias" {
+                if !room.hasExplicitName, let alias = content["alias"] as? String, !alias.isEmpty {
+                    room.displayName = alias
+                }
+            } else if type == "m.room.avatar" {
+                if let url = content["url"] as? String, url.hasPrefix("mxc://") {
+                    room.avatarMxcUrl = url
                 }
             } else if type == "m.room.encryption" {
                 room.isEncrypted = true
                 room.encryptionAlgorithm = content["algorithm"] as? String
             } else if type == "m.room.member" {
                 let stateKey = (ev["state_key"] as? String) ?? ""
-                if let displayName = content["displayname"] as? String, !displayName.isEmpty {
+                if stateKey.isEmpty {
+                    continue
+                }
+                if let displayName = content["displayname"] as? String, !displayName.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
                     room.memberNames[stateKey] = displayName
-                    if room.displayName == room.roomId && stateKey != (self.session?.userId ?? "") {
-                        room.displayName = displayName
+                }
+                if let avatarUrl = content["avatar_url"] as? String, avatarUrl.hasPrefix("mxc://") {
+                    room.memberAvatars[stateKey] = avatarUrl
+                }
+            }
+        }
+    }
+
+    private func finalizeRoomMetadata(_ room: inout MatrixRoom, myUserId: String) {
+        if room.hasExplicitName {
+            return
+        }
+
+        // Prefer non-bot hero members reported by Matrix summary.m.heroes
+        var candidateIds = room.heroIds.filter { $0 != myUserId && !isBridgeBotUserId($0) }
+        if candidateIds.isEmpty {
+            candidateIds = room.heroIds.filter { $0 != myUserId }
+        }
+        if candidateIds.isEmpty {
+            candidateIds = room.memberNames.keys.filter { $0 != myUserId && !isBridgeBotUserId($0) }.sorted()
+        }
+        if candidateIds.isEmpty {
+            candidateIds = room.memberNames.keys.filter { $0 != myUserId }.sorted()
+        }
+
+        if let firstHero = candidateIds.first {
+            if candidateIds.count == 1 {
+                room.displayName = room.memberNames[firstHero] ?? firstHero
+            } else {
+                let names = candidateIds.prefix(3).map { room.memberNames[$0] ?? $0 }
+                room.displayName = names.joined(separator: ", ")
+            }
+            if room.avatarMxcUrl == nil, let heroAvatar = room.memberAvatars[firstHero] {
+                room.avatarMxcUrl = heroAvatar
+            }
+        }
+
+        if room.displayName.hasPrefix("!") && room.bridgeLabel != nil {
+            room.displayName = "\(room.bridgeLabel!) Chat"
+        }
+    }
+
+    private func persistRoomSummariesLocked(_ rooms: [MatrixRoom]) {
+        let summaries: [[String: Any]] = rooms.prefix(60).map { room in
+            return [
+                "room_id": room.roomId,
+                "display_name": room.displayName,
+                "preview": room.lastMessagePreview,
+                "ts": NSNumber(value: room.lastTimestampMs),
+                "unread": room.unreadCount,
+                "encrypted": room.isEncrypted,
+                "bridge": room.bridgeLabel ?? "",
+                "avatar": room.avatarMxcUrl ?? ""
+            ]
+        }
+        SessionStore.shared.saveRoomSummaries(summaries)
+    }
+
+    private func restoreCachedRoomSummaries() {
+        let summaries = SessionStore.shared.loadRoomSummaries()
+        if summaries.isEmpty {
+            return
+        }
+        cacheLock.lock()
+        for dict in summaries {
+            guard let roomId = dict["room_id"] as? String, !roomId.isEmpty else {
+                continue
+            }
+            if roomCache[roomId] != nil {
+                continue
+            }
+            let bridgeRaw = (dict["bridge"] as? String) ?? ""
+            let avatarRaw = (dict["avatar"] as? String) ?? ""
+            let savedName = (dict["display_name"] as? String) ?? roomId
+            let restored = MatrixRoom(
+                roomId: roomId,
+                displayName: savedName,
+                hasExplicitName: !(savedName.hasPrefix("!") || savedName.hasPrefix("@")),
+                lastMessagePreview: (dict["preview"] as? String) ?? "",
+                lastTimestampMs: (dict["ts"] as? NSNumber)?.int64Value ?? 0,
+                unreadCount: (dict["unread"] as? Int) ?? 0,
+                isEncrypted: (dict["encrypted"] as? Bool) ?? false,
+                isSpace: false,
+                encryptionAlgorithm: nil,
+                bridgeLabel: bridgeRaw.isEmpty ? nil : bridgeRaw,
+                avatarMxcUrl: avatarRaw.isEmpty ? nil : avatarRaw,
+                messages: [],
+                memberNames: [:],
+                memberAvatars: [:],
+                heroIds: []
+            )
+            roomCache[roomId] = restored
+        }
+        cacheLock.unlock()
+    }
+
+    func downloadAvatar(mxcUrl: String, completion: @escaping (Data?) -> Void) {
+        guard mxcUrl.hasPrefix("mxc://") else {
+            completion(nil)
+            return
+        }
+        if let cached = avatarCache.object(forKey: mxcUrl as NSString) {
+            completion(cached as Data)
+            return
+        }
+        guard let activeSession = self.session else {
+            completion(nil)
+            return
+        }
+        let withoutScheme = String(mxcUrl.dropFirst("mxc://".count))
+        guard let slashIdx = withoutScheme.firstIndex(of: "/") else {
+            completion(nil)
+            return
+        }
+        let server = String(withoutScheme[..<slashIdx])
+        let mediaId = String(withoutScheme[withoutScheme.index(after: slashIdx)...])
+        if server.isEmpty || mediaId.isEmpty {
+            completion(nil)
+            return
+        }
+        let baseHS = SafeURL.normalizeHomeserver(activeSession.homeserver)
+        let encServer = SafeURL.encodePathComponent(server)
+        let encMedia = SafeURL.encodePathComponent(mediaId)
+        let token = activeSession.accessToken
+
+        // Try Matrix v1.11 authenticated media first (Beeper/Synapse), then legacy media v3.
+        let primaryUrl = "\(baseHS)/_matrix/client/v1/media/thumbnail/\(encServer)/\(encMedia)?width=96&height=96&method=crop"
+        let fallbackUrl = "\(baseHS)/_matrix/media/v3/thumbnail/\(encServer)/\(encMedia)?width=96&height=96&method=crop"
+
+        workQueue.async { [weak self] in
+            let fetchBytes: (String) -> Data? = { urlStr -> Data? in
+                var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+                let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
+                    urlStr.withCString { urlPtr -> Int32 in
+                        token.withCString { tokPtr -> Int32 in
+                            return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 20, &response)
+                        }
                     }
                 }
+                var imageData: Data? = nil
+                if ok == 1 && response.curl_code == 0 && response.http_status >= 200 && response.http_status < 300,
+                   let rawPtr = response.body, response.body_len > 0 {
+                    imageData = Data(bytes: rawPtr, count: response.body_len)
+                }
+                curl_http_response_free(&response)
+                return imageData
+            }
+
+            let data = fetchBytes(primaryUrl) ?? fetchBytes(fallbackUrl)
+            if let validData = data {
+                self?.avatarCache.setObject(validData as NSData, forKey: mxcUrl as NSString)
+            }
+            DispatchQueue.main.async {
+                completion(data)
             }
         }
     }
@@ -769,6 +981,7 @@ final class MatrixClient {
             method: "GET",
             path: "/_matrix/client/v3/room_keys/keys",
             query: ["version": version],
+            timeoutSeconds: 90,
             completion: completion
         )
     }
