@@ -55,7 +55,8 @@ for dylib in "${REQUIRED_SWIFTLIBS[@]}"; do
     echo "    + ${dylib}"
     cp "${SRC_LIB}" "${FRAMEWORKS_DIR}/${dylib}"
     # Extract armv7 slice if fat binary so iOS 9.3.5 stays slim and clean
-    if lipo -info "${FRAMEWORKS_DIR}/${dylib}" | grep -q "armv7"; then
+    LIPO_INFO="$(lipo -info "${FRAMEWORKS_DIR}/${dylib}" 2>/dev/null || true)"
+    if [[ "${LIPO_INFO}" == *"armv7"* ]]; then
       lipo "${FRAMEWORKS_DIR}/${dylib}" -thin armv7 -output "${FRAMEWORKS_DIR}/${dylib}.thin" || true
       if [ -f "${FRAMEWORKS_DIR}/${dylib}.thin" ]; then
         mv "${FRAMEWORKS_DIR}/${dylib}.thin" "${FRAMEWORKS_DIR}/${dylib}"

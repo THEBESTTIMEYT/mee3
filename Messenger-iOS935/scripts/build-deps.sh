@@ -66,12 +66,21 @@ if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
 fi
 
 echo "==> Verifying OpenSSL static archives..."
+ls -lh "${PREFIX}/lib/libcrypto.a" "${PREFIX}/lib/libssl.a"
 lipo -info "${PREFIX}/lib/libcrypto.a" || file "${PREFIX}/lib/libcrypto.a"
 lipo -info "${PREFIX}/lib/libssl.a" || file "${PREFIX}/lib/libssl.a"
-if ! nm -g "${PREFIX}/lib/libcrypto.a" 2>/dev/null | grep -q "HMAC_Update"; then
+TMP_SYMS="$(mktemp)"
+nm -g "${PREFIX}/lib/libcrypto.a" > "${TMP_SYMS}" 2>&1 || true
+if ! grep -q "HMAC_Update" "${TMP_SYMS}"; then
   echo "::error::HMAC_Update symbol not found in ${PREFIX}/lib/libcrypto.a"
+  echo "==> First 30 lines of nm output:"
+  head -n 30 "${TMP_SYMS}" || true
+  rm -f "${TMP_SYMS}"
   exit 1
 fi
+echo "==> Found HMAC_Update symbol(s):"
+grep "HMAC_Update" "${TMP_SYMS}" | head -n 5 || true
+rm -f "${TMP_SYMS}"
 
 # Verify a real armv7 link test against libcrypto.a before running curl configure
 TMP_SSL="$(mktemp -d)"
