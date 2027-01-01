@@ -3462,7 +3462,7 @@ final class CloudBrowserVC: UIViewController {
                 strongSelf.loadingLabel.text = isRTL
                     ? "رمز الحماية غير مطابق (401).\nانسخ قيمة BRIDGE_TOKEN من Render\nأو احذفها مؤقتاً من Environment."
                     : "Token mismatch (HTTP 401).\nCopy BRIDGE_TOKEN from Render Environment\ninto app settings."
-                strongSelf.callStateLabel.textColor = Theme.destructive
+                strongSelf.callStateLabel.textColor = Theme.danger
                 strongSelf.callStateLabel.text = isRTL ? "خطأ في رمز الحماية (401)" : "Auth failed (401 token mismatch)"
             } else {
                 strongSelf.failedStatusCount += 1
