@@ -2290,7 +2290,11 @@ static void *cloud_audio_worker(void *arg) {
             g_cloud_sock = -1;
             if (g_cloud_active) {
                 g_cloud_state = 3;
-                snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Server not ready / WS rejected");
+                if (strstr(hdr_buf, " 401 ") != NULL) {
+                    snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Auth rejected (401 token mismatch)");
+                } else {
+                    snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Server not ready / WS rejected");
+                }
             }
         }
         pthread_mutex_unlock(&g_cloud_lock);

@@ -2363,6 +2363,24 @@ final class MatrixClient {
                        let existingUrl = sd["url"] as? String,
                        !existingUrl.isEmpty {
                         finalUrl = existingUrl
+                        // Sync existing BRIDGE_TOKEN from Render so we don't overwrite it with a new random token (401)
+                        if let serviceId = svc["id"] as? String, !serviceId.isEmpty {
+                            let envRes = renderJsonRequest("GET", "https://api.render.com/v1/services/\(serviceId)/env-vars?limit=50", nil, 15)
+                            if envRes.ok == 1 && envRes.status >= 200 && envRes.status < 300,
+                               let envData = envRes.body.data(using: .utf8),
+                               let envArr = (try? JSONSerialization.jsonObject(with: envData, options: [])) as? [[String: Any]] {
+                                var foundToken = ""
+                                for item in envArr {
+                                    let entry = (item["envVar"] as? [String: Any]) ?? item
+                                    if let k = entry["key"] as? String, k == "BRIDGE_TOKEN",
+                                       let v = entry["value"] as? String {
+                                        foundToken = v
+                                        break
+                                    }
+                                }
+                                bridgeToken = foundToken
+                            }
+                        }
                     } else {
                         let msg = createRes.err.isEmpty ? "HTTP \(createRes.status): \(createRes.body)" : createRes.err
                         DispatchQueue.main.async {
