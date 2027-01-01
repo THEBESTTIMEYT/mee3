@@ -1,6 +1,7 @@
 import UIKit
+import MobileCoreServices
 
-final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
+final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let searchBar = UISearchBar()
     private let refreshControl = UIRefreshControl()
@@ -13,12 +14,21 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     private var requestedMetadataRooms = Set<String>()
     private var checkedJoinedRooms = false
     private var isBackfillingMetadata = false
+    private var optionsButton: UIBarButtonItem?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.surface
         navigationController?.setNavigationBarHidden(false, animated: false)
 
+        configureNavigationItems()
+        setupViews()
+        allRooms = MatrixClient.shared.cachedRooms()
+        applyFilter(query: "")
+        triggerSync()
+    }
+
+    private func configureNavigationItems() {
         let isRTL = SessionStore.shared.isRTLPreferred()
         title = isRTL ? "الدردشات" : "Chats"
 
@@ -28,23 +38,21 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             target: self,
             action: #selector(handleRecoveryKeyTapped)
         )
-        let logoutButton = UIBarButtonItem(
-            title: isRTL ? "خروج" : "Log Out",
+        let menuButton = UIBarButtonItem(
+            title: isRTL ? "خيارات" : "Options",
             style: .plain,
             target: self,
-            action: #selector(handleLogoutTapped)
+            action: #selector(handleOptionsTapped)
         )
+        self.optionsButton = menuButton
         navigationItem.rightBarButtonItem = keyButton
-        navigationItem.leftBarButtonItem = logoutButton
-
-        setupViews()
-        allRooms = MatrixClient.shared.cachedRooms()
-        applyFilter(query: "")
-        triggerSync()
+        navigationItem.leftBarButtonItem = menuButton
+        searchBar.placeholder = isRTL ? "بحث في المحادثات" : "Search chats"
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        configureNavigationItems()
         allRooms = MatrixClient.shared.cachedRooms()
         applyFilter(query: searchBar.text ?? "")
         startPolling()
@@ -72,6 +80,10 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         tableView.backgroundColor = Theme.surface
         tableView.register(RoomTableCell.self, forCellReuseIdentifier: "RoomCell")
         view.addSubview(tableView)
+
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleTableLongPress(_:)))
+        longPress.minimumPressDuration = 0.55
+        tableView.addGestureRecognizer(longPress)
 
         refreshControl.tintColor = Theme.messengerBlue
         refreshControl.addTarget(self, action: #selector(handleRefresh), for: .valueChanged)
@@ -115,7 +127,6 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     }
 
     @objc private func handleRefresh() {
-        // Pull-to-refresh fetches missing room list/names and forces a fresh sync.
         checkedJoinedRooms = false
         requestedMetadataRooms.removeAll()
         if allRooms.count <= 1 {
@@ -215,6 +226,160 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         tableView.reloadData()
     }
 
+    private func togglePin(for roomId: String) {
+        SessionStore.shared.togglePinRoom(roomId)
+        allRooms = MatrixClient.shared.cachedRooms()
+        applyFilter(query: searchBar.text ?? "")
+    }
+
+    @objc private func handleTableLongPress(_ gesture: UILongPressGestureRecognizer) {
+        if gesture.state != .began {
+            return
+        }
+        let point = gesture.location(in: tableView)
+        guard let indexPath = tableView.indexPathForRow(at: point),
+              indexPath.row < filteredRooms.count else {
+            return
+        }
+        let room = filteredRooms[indexPath.row]
+        let isRTL = SessionStore.shared.isRTLPreferred()
+        let isPinned = SessionStore.shared.isRoomPinned(room.roomId)
+
+        let sheet = UIAlertController(title: room.displayName, message: nil, preferredStyle: .actionSheet)
+        let pinTitle = isPinned
+            ? (isRTL ? "إلغاء تثبيت المحادثة" : "Unpin Chat")
+            : (isRTL ? "تثبيت المحادثة بالأعلى" : "Pin Chat to Top")
+        sheet.addAction(UIAlertAction(title: pinTitle, style: .default) { [weak self] _ in
+            self?.togglePin(for: room.roomId)
+        })
+        sheet.addAction(UIAlertAction(title: isRTL ? "فتح المحادثة" : "Open Chat", style: .default) { [weak self] _ in
+            let timelineVC = RoomTimelineVC(room: room)
+            self?.navigationController?.pushViewController(timelineVC, animated: true)
+        })
+        sheet.addAction(UIAlertAction(title: isRTL ? "إلغاء" : "Cancel", style: .cancel, handler: nil))
+
+        if let popover = sheet.popoverPresentationController {
+            if let cell = tableView.cellForRow(at: indexPath) {
+                popover.sourceView = cell
+                popover.sourceRect = cell.bounds
+            } else {
+                popover.sourceView = tableView
+                popover.sourceRect = CGRect(x: point.x, y: point.y, width: 1, height: 1)
+            }
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    @objc private func handleOptionsTapped() {
+        let isRTL = SessionStore.shared.isRTLPreferred()
+        let sheet = UIAlertController(
+            title: isRTL ? "خيارات التطبيق" : "App Options",
+            message: nil,
+            preferredStyle: .actionSheet
+        )
+
+        sheet.addAction(UIAlertAction(
+            title: isRTL ? "اختيار صورة خلفية للمحادثات" : "Choose Chat Wallpaper",
+            style: .default
+        ) { [weak self] _ in
+            self?.presentWallpaperPicker()
+        })
+
+        if SessionStore.shared.loadWallpaperData() != nil {
+            sheet.addAction(UIAlertAction(
+                title: isRTL ? "إزالة الخلفية والعودة للوضع الافتراضي" : "Reset Wallpaper",
+                style: .destructive
+            ) { _ in
+                SessionStore.shared.clearWallpaper()
+            })
+        }
+
+        sheet.addAction(UIAlertAction(
+            title: isRTL ? "Switch to English (LTR)" : "التبديل إلى العربية (RTL)",
+            style: .default
+        ) { [weak self] _ in
+            let next = !SessionStore.shared.isRTLPreferred()
+            SessionStore.shared.setRTLPreferred(next)
+            Theme.applyGlobalAppearance()
+            self?.configureNavigationItems()
+            self?.tableView.reloadData()
+        })
+
+        sheet.addAction(UIAlertAction(
+            title: isRTL ? "تسجيل الخروج" : "Log Out",
+            style: .destructive
+        ) { [weak self] _ in
+            self?.handleLogoutTapped()
+        })
+
+        sheet.addAction(UIAlertAction(
+            title: isRTL ? "إلغاء" : "Cancel",
+            style: .cancel,
+            handler: nil
+        ))
+
+        if let popover = sheet.popoverPresentationController {
+            popover.barButtonItem = optionsButton
+        }
+        present(sheet, animated: true, completion: nil)
+    }
+
+    private func presentWallpaperPicker() {
+        guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) else {
+            return
+        }
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.mediaTypes = [kUTTypeImage as String]
+        picker.delegate = self
+        picker.modalPresentationStyle = .popover
+        if let popover = picker.popoverPresentationController {
+            popover.barButtonItem = optionsButton
+        }
+        present(picker, animated: true, completion: nil)
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+    }
+
+    func imagePickerController(
+        _ picker: UIImagePickerController,
+        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+    ) {
+        picker.dismiss(animated: true, completion: nil)
+        guard let pickedImage = info[.originalImage] as? UIImage else {
+            return
+        }
+        let resized = resizeImageIfNeeded(pickedImage, maxDimension: 1800.0)
+        if let jpegData = resized.jpegData(compressionQuality: 0.82) {
+            SessionStore.shared.saveWallpaperData(jpegData)
+            let isRTL = SessionStore.shared.isRTLPreferred()
+            let alert = UIAlertController(
+                title: isRTL ? "تم حفظ الخلفية" : "Wallpaper Saved",
+                message: isRTL ? "ستظهر الخلفية الجديدة داخل جميع المحادثات." : "Your selected photo is now set as the chat background.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: isRTL ? "حسناً" : "OK", style: .default, handler: nil))
+            present(alert, animated: true, completion: nil)
+        }
+    }
+
+    private func resizeImageIfNeeded(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        if longest <= maxDimension || longest <= 0 {
+            return image
+        }
+        let scale = maxDimension / longest
+        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+        UIGraphicsBeginImageContextWithOptions(targetSize, false, 1.0)
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+        let scaled = UIGraphicsGetImageFromCurrentImageContext()
+        UIGraphicsEndImageContext()
+        return scaled ?? image
+    }
+
     @objc private func handleRecoveryKeyTapped() {
         let recoveryVC = RecoveryKeyVC()
         recoveryVC.onKeysImported = { [weak self] in
@@ -232,7 +397,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         present(nav, animated: true, completion: nil)
     }
 
-    @objc private func handleLogoutTapped() {
+    private func handleLogoutTapped() {
         MatrixClient.shared.logout()
         if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
             appDelegate.switchRoot(to: LoginVC())
@@ -267,6 +432,21 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         let room = filteredRooms[indexPath.row]
         let timelineVC = RoomTimelineVC(room: room)
         navigationController?.pushViewController(timelineVC, animated: true)
+    }
+
+    func tableView(_ tableView: UITableView, editActionsForRowAt indexPath: IndexPath) -> [UITableViewRowAction]? {
+        guard indexPath.row < filteredRooms.count else {
+            return nil
+        }
+        let room = filteredRooms[indexPath.row]
+        let isRTL = SessionStore.shared.isRTLPreferred()
+        let isPinned = SessionStore.shared.isRoomPinned(room.roomId)
+        let actionTitle = isPinned ? (isRTL ? "إلغاء التثبيت" : "Unpin") : (isRTL ? "تثبيت" : "Pin")
+        let pinAction = UITableViewRowAction(style: .normal, title: actionTitle) { [weak self] _, _ in
+            self?.togglePin(for: room.roomId)
+        }
+        pinAction.backgroundColor = isPinned ? Theme.textSecondary : Theme.messengerBlue
+        return [pinAction]
     }
 }
 
@@ -382,6 +562,9 @@ private final class RoomTableCell: UITableViewCell {
     }
 
     func configure(with room: MatrixRoom) {
+        let isPinned = SessionStore.shared.isRoomPinned(room.roomId)
+        backgroundColor = isPinned ? UIColor(red: 238.0 / 255.0, green: 245.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0) : Theme.surface
+
         avatarView.backgroundColor = Theme.avatarColor(for: room.roomId)
         initialsLabel.text = Theme.initials(for: room.displayName)
         avatarImageView.image = nil
@@ -400,14 +583,31 @@ private final class RoomTableCell: UITableViewCell {
             }
         }
 
-        nameLabel.text = room.displayName
-        previewLabel.text = room.lastMessagePreview.isEmpty ? "No messages yet" : room.lastMessagePreview
+        let isRTLPref = SessionStore.shared.isRTLPreferred()
+        nameLabel.text = isPinned ? "📌 \(room.displayName)" : room.displayName
+
+        var preview = room.lastMessagePreview
+        if preview.isEmpty {
+            preview = isRTLPref ? "لا توجد رسائل بعد" : "No messages yet"
+        } else if isRTLPref {
+            if preview == "📷 Photo" {
+                preview = "📷 صورة"
+            } else if preview == "🎬 Video" {
+                preview = "🎬 فيديو"
+            } else if preview == "🎤 Voice message" {
+                preview = "🎤 رسالة صوتية"
+            }
+        }
+        previewLabel.text = preview
         timeLabel.text = Theme.formatTime(timestampMs: room.lastTimestampMs)
 
-        let isRTL = SessionStore.shared.isRTLPreferred() || TextDirectionHelper.containsArabic(room.lastMessagePreview)
+        let isRTL = isRTLPref || TextDirectionHelper.containsArabic(preview)
         previewLabel.textAlignment = isRTL ? .right : .left
 
         var metaParts = [String]()
+        if isPinned {
+            metaParts.append(isRTLPref ? "مثبت" : "Pinned")
+        }
         if let bridge = room.bridgeLabel {
             metaParts.append(bridge)
         }

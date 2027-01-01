@@ -8,13 +8,12 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
 
-    private let modeSegmented = UISegmentedControl(items: ["Beeper Email", "Token / Password"])
     private let homeserverLabel = UILabel()
     private let homeserverField = UITextField()
-    private let usernameLabel = UILabel()
-    private let usernameField = UITextField()
-    private let secretLabel = UILabel()
-    private let secretField = UITextField()
+    private let emailLabel = UILabel()
+    private let emailField = UITextField()
+    private let codeLabel = UILabel()
+    private let codeField = UITextField()
     private let hintLabel = UILabel()
 
     private let loginButton = UIButton(type: .system)
@@ -53,12 +52,12 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
         scrollView.addSubview(contentView)
 
         logoBadge.translatesAutoresizingMaskIntoConstraints = false
-        logoBadge.backgroundColor = Theme.messengerBlue
+        logoBadge.backgroundColor = UIColor(red: 139.0 / 255.0, green: 51.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
         logoBadge.layer.cornerRadius = 24.0
         contentView.addSubview(logoBadge)
 
         logoGlyph.translatesAutoresizingMaskIntoConstraints = false
-        logoGlyph.text = "M"
+        logoGlyph.text = "⚡"
         logoGlyph.font = UIFont.boldSystemFont(ofSize: 34.0)
         logoGlyph.textColor = UIColor.white
         logoGlyph.textAlignment = .center
@@ -77,30 +76,26 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
         subtitleLabel.numberOfLines = 0
         contentView.addSubview(subtitleLabel)
 
-        modeSegmented.translatesAutoresizingMaskIntoConstraints = false
-        modeSegmented.selectedSegmentIndex = 0
-        modeSegmented.tintColor = Theme.messengerBlue
-        modeSegmented.addTarget(self, action: #selector(handleModeChanged), for: .valueChanged)
-        contentView.addSubview(modeSegmented)
-
         configureLabel(homeserverLabel)
-        configureTextField(homeserverField, placeholder: "https://matrix.beeper.com", secure: false)
+        configureTextField(homeserverField, placeholder: "https://matrix.beeper.com")
         homeserverField.text = "https://matrix.beeper.com"
         homeserverField.keyboardType = .URL
         homeserverField.autocapitalizationType = .none
         homeserverField.autocorrectionType = .no
 
-        configureLabel(usernameLabel)
-        configureTextField(usernameField, placeholder: "email@example.com", secure: false)
-        usernameField.autocapitalizationType = .none
-        usernameField.autocorrectionType = .no
-        usernameField.addTarget(self, action: #selector(handleEmailFieldChanged), for: .editingChanged)
+        configureLabel(emailLabel)
+        configureTextField(emailField, placeholder: "example@gmail.com")
+        emailField.keyboardType = .emailAddress
+        emailField.autocapitalizationType = .none
+        emailField.autocorrectionType = .no
+        emailField.addTarget(self, action: #selector(handleEmailFieldChanged), for: .editingChanged)
 
-        configureLabel(secretLabel)
-        configureTextField(secretField, placeholder: "6-digit code", secure: false)
-        secretField.autocapitalizationType = .none
-        secretField.autocorrectionType = .no
-        secretField.returnKeyType = .go
+        configureLabel(codeLabel)
+        configureTextField(codeField, placeholder: "6-digit code")
+        codeField.keyboardType = .numbersAndPunctuation
+        codeField.autocapitalizationType = .none
+        codeField.autocorrectionType = .no
+        codeField.returnKeyType = .go
 
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
         hintLabel.font = UIFont.systemFont(ofSize: 12.5)
@@ -152,7 +147,7 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
             contentView.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
             contentView.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
 
-            logoBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 48.0),
+            logoBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 54.0),
             logoBadge.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
             logoBadge.widthAnchor.constraint(equalToConstant: 72.0),
             logoBadge.heightAnchor.constraint(equalToConstant: 72.0),
@@ -168,12 +163,7 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
             subtitleLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
             subtitleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 380.0),
 
-            modeSegmented.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 24.0),
-            modeSegmented.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            modeSegmented.widthAnchor.constraint(equalToConstant: 360.0),
-            modeSegmented.heightAnchor.constraint(equalToConstant: 34.0),
-
-            homeserverLabel.topAnchor.constraint(equalTo: modeSegmented.bottomAnchor, constant: 20.0),
+            homeserverLabel.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 28.0),
             homeserverLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
             homeserverLabel.widthAnchor.constraint(equalToConstant: 360.0),
 
@@ -182,25 +172,25 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
             homeserverField.widthAnchor.constraint(equalToConstant: 360.0),
             homeserverField.heightAnchor.constraint(equalToConstant: 44.0),
 
-            usernameLabel.topAnchor.constraint(equalTo: homeserverField.bottomAnchor, constant: 16.0),
-            usernameLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            usernameLabel.widthAnchor.constraint(equalToConstant: 360.0),
+            emailLabel.topAnchor.constraint(equalTo: homeserverField.bottomAnchor, constant: 16.0),
+            emailLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            emailLabel.widthAnchor.constraint(equalToConstant: 360.0),
 
-            usernameField.topAnchor.constraint(equalTo: usernameLabel.bottomAnchor, constant: 6.0),
-            usernameField.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            usernameField.widthAnchor.constraint(equalToConstant: 360.0),
-            usernameField.heightAnchor.constraint(equalToConstant: 44.0),
+            emailField.topAnchor.constraint(equalTo: emailLabel.bottomAnchor, constant: 6.0),
+            emailField.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            emailField.widthAnchor.constraint(equalToConstant: 360.0),
+            emailField.heightAnchor.constraint(equalToConstant: 44.0),
 
-            secretLabel.topAnchor.constraint(equalTo: usernameField.bottomAnchor, constant: 16.0),
-            secretLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            secretLabel.widthAnchor.constraint(equalToConstant: 360.0),
+            codeLabel.topAnchor.constraint(equalTo: emailField.bottomAnchor, constant: 16.0),
+            codeLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            codeLabel.widthAnchor.constraint(equalToConstant: 360.0),
 
-            secretField.topAnchor.constraint(equalTo: secretLabel.bottomAnchor, constant: 6.0),
-            secretField.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            secretField.widthAnchor.constraint(equalToConstant: 360.0),
-            secretField.heightAnchor.constraint(equalToConstant: 44.0),
+            codeField.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 6.0),
+            codeField.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            codeField.widthAnchor.constraint(equalToConstant: 360.0),
+            codeField.heightAnchor.constraint(equalToConstant: 44.0),
 
-            hintLabel.topAnchor.constraint(equalTo: secretField.bottomAnchor, constant: 8.0),
+            hintLabel.topAnchor.constraint(equalTo: codeField.bottomAnchor, constant: 8.0),
             hintLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
             hintLabel.widthAnchor.constraint(equalToConstant: 360.0),
 
@@ -226,11 +216,10 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
             rtlButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -36.0)
         ])
 
-        // Compact phone width fallback
         let minPadding: CGFloat = 24.0
         if view.bounds.width < 410.0 {
             let maxW = view.bounds.width - (minPadding * 2.0)
-            for sub in [modeSegmented, homeserverLabel, homeserverField, usernameLabel, usernameField, secretLabel, secretField, hintLabel, loginButton, statusLabel] {
+            for sub in [homeserverLabel, homeserverField, emailLabel, emailField, codeLabel, codeField, hintLabel, loginButton, statusLabel] {
                 for constraint in sub.constraints {
                     if constraint.firstItem as? UIView === sub && constraint.firstAttribute == .width {
                         constraint.constant = maxW
@@ -247,10 +236,9 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
         contentView.addSubview(label)
     }
 
-    private func configureTextField(_ field: UITextField, placeholder: String, secure: Bool) {
+    private func configureTextField(_ field: UITextField, placeholder: String) {
         field.translatesAutoresizingMaskIntoConstraints = false
         field.placeholder = placeholder
-        field.isSecureTextEntry = secure
         field.font = UIFont.systemFont(ofSize: 15.0)
         field.textColor = Theme.textPrimary
         field.backgroundColor = Theme.background
@@ -267,114 +255,61 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
 
     private func applyLocalization() {
         let isRTL = SessionStore.shared.isRTLPreferred()
-        let isEmailMode = (modeSegmented.selectedSegmentIndex == 0)
         let alignment: NSTextAlignment = isRTL ? .right : .left
         let attr: UISemanticContentAttribute = isRTL ? .forceRightToLeft : .forceLeftToRight
 
         view.semanticContentAttribute = attr
         homeserverLabel.textAlignment = alignment
-        usernameLabel.textAlignment = alignment
-        secretLabel.textAlignment = alignment
+        emailLabel.textAlignment = alignment
+        codeLabel.textAlignment = alignment
         homeserverField.textAlignment = .left
-        usernameField.textAlignment = isEmailMode ? .left : alignment
-        secretField.textAlignment = .left
+        emailField.textAlignment = .left
+        codeField.textAlignment = .left
         hintLabel.textAlignment = alignment
 
+        let hasReq = (pendingBeeperRequestId != nil)
+        codeField.isEnabled = hasReq
+        codeField.alpha = hasReq ? 1.0 : 0.55
+        resendButton.isHidden = !hasReq
+
         if isRTL {
-            modeSegmented.setTitle("بريد Beeper (جهاز جديد)", forSegmentAt: 0)
-            modeSegmented.setTitle("رمز syt_ / كلمة مرور", forSegmentAt: 1)
             titleLabel.text = "Messenger"
-            subtitleLabel.text = "عميل Matrix و Beeper المشفر بالكامل لنظام iOS 9.3.5"
+            subtitleLabel.text = "تسجيل الدخول الآمن عبر بريد Beeper المشفر بالكامل"
             homeserverLabel.text = "الخادم (Homeserver)"
-            rtlButton.setTitle("Switch to English (LTR)", for: .normal)
+            emailLabel.text = "البريد الإلكتروني في Beeper"
+            emailField.placeholder = "example@gmail.com"
+            codeLabel.text = "رمز التحقق المرسل للبريد"
+            codeField.placeholder = "أدخل الرمز المكون من 6 أرقام بعد وصوله"
+            hintLabel.text = "ينشئ تسجيل الدخول عبر البريد جلسة وجهازاً مستقلاً للآيباد دون أي تعارض مع الكمبيوتر."
+            loginButton.setTitle(hasReq ? "تأكيد الرمز وتسجيل الدخول" : "إرسال رمز التحقق للبريد", for: .normal)
             resendButton.setTitle("إعادة إرسال الرمز", for: .normal)
-
-            if isEmailMode {
-                usernameLabel.text = "البريد الإلكتروني في Beeper"
-                usernameField.placeholder = "example@gmail.com"
-                usernameField.keyboardType = .emailAddress
-                secretLabel.text = "رمز التحقق المرسل للبريد"
-                secretField.placeholder = "أدخل الرمز المكون من 6 أرقام بعد وصوله"
-                secretField.isSecureTextEntry = false
-                secretField.keyboardType = .numbersAndPunctuation
-                let hasReq = (pendingBeeperRequestId != nil)
-                secretField.isEnabled = hasReq
-                secretField.alpha = hasReq ? 1.0 : 0.55
-                resendButton.isHidden = !hasReq
-                hintLabel.text = "ينشئ هذا الخيار جلسة وجهازاً مستقلاً للآيباد عبر بريدك دون التعارض مع تطبيق Beeper على الكمبيوتر."
-                loginButton.setTitle(hasReq ? "تأكيد الرمز وتسجيل الدخول" : "إرسال رمز التحقق للبريد", for: .normal)
-            } else {
-                usernameLabel.text = "اسم المستخدم (اختياري)"
-                usernameField.placeholder = "اتركه فارغاً لاستخدام رمز syt_..."
-                usernameField.keyboardType = .default
-                secretLabel.text = "رمز الوصول (syt_...) أو كلمة المرور"
-                secretField.placeholder = "syt_... أو كلمة المرور"
-                secretField.isSecureTextEntry = true
-                secretField.keyboardType = .default
-                secretField.isEnabled = true
-                secretField.alpha = 1.0
-                resendButton.isHidden = true
-                hintLabel.text = "ملاحظة: لا تستخدم نفس رمز syt_ الخاص بالكمبيوتر حتى لا تتعارض مفاتيح التشفير بين الجهازين."
-                loginButton.setTitle("تسجيل الدخول", for: .normal)
-            }
+            rtlButton.setTitle("Switch to English (LTR)", for: .normal)
         } else {
-            modeSegmented.setTitle("Beeper Email (New Device)", forSegmentAt: 0)
-            modeSegmented.setTitle("Token / Password", forSegmentAt: 1)
             titleLabel.text = "Messenger"
-            subtitleLabel.text = "Native E2EE Matrix & Beeper client for iOS 9.3.5"
+            subtitleLabel.text = "Sign in securely with your Beeper Email"
             homeserverLabel.text = "Homeserver"
-            rtlButton.setTitle("التبديل إلى العربية (RTL)", for: .normal)
+            emailLabel.text = "Beeper Email"
+            emailField.placeholder = "example@gmail.com"
+            codeLabel.text = "Email Verification Code"
+            codeField.placeholder = "Enter 6-digit code after sending"
+            hintLabel.text = "Creates an independent encrypted device session for this iPad with zero conflicts with Beeper Desktop."
+            loginButton.setTitle(hasReq ? "Verify Code & Sign In" : "Send Verification Code", for: .normal)
             resendButton.setTitle("Resend code", for: .normal)
-
-            if isEmailMode {
-                usernameLabel.text = "Beeper Email"
-                usernameField.placeholder = "example@gmail.com"
-                usernameField.keyboardType = .emailAddress
-                secretLabel.text = "Email Verification Code"
-                secretField.placeholder = "Enter 6-digit code after sending"
-                secretField.isSecureTextEntry = false
-                secretField.keyboardType = .numbersAndPunctuation
-                let hasReq = (pendingBeeperRequestId != nil)
-                secretField.isEnabled = hasReq
-                secretField.alpha = hasReq ? 1.0 : 0.55
-                resendButton.isHidden = !hasReq
-                hintLabel.text = "Signs in via Beeper email code and creates an independent device ID for your iPad so it never conflicts with Beeper Desktop."
-                loginButton.setTitle(hasReq ? "Verify Code & Sign In" : "Send Verification Code", for: .normal)
-            } else {
-                usernameLabel.text = "Username (optional)"
-                usernameField.placeholder = "Leave empty for Access Token (Beeper)"
-                usernameField.keyboardType = .default
-                secretLabel.text = "Access Token (syt_...) or Password"
-                secretField.placeholder = "syt_... Access Token or Password"
-                secretField.isSecureTextEntry = true
-                secretField.keyboardType = .default
-                secretField.isEnabled = true
-                secretField.alpha = 1.0
-                resendButton.isHidden = true
-                hintLabel.text = "Avoid reusing Beeper Desktop's syt_ token directly — use Beeper Email mode to give this iPad its own device ID."
-                loginButton.setTitle("Sign In", for: .normal)
-            }
+            rtlButton.setTitle("التبديل إلى العربية (RTL)", for: .normal)
         }
     }
 
-    @objc private func handleModeChanged() {
-        pendingBeeperRequestId = nil
-        secretField.text = ""
-        statusLabel.text = ""
-        applyLocalization()
-    }
-
     @objc private func handleEmailFieldChanged() {
-        if modeSegmented.selectedSegmentIndex == 0 && pendingBeeperRequestId != nil {
+        if pendingBeeperRequestId != nil {
             pendingBeeperRequestId = nil
-            secretField.text = ""
+            codeField.text = ""
             applyLocalization()
         }
     }
 
     @objc private func handleResendCode() {
         pendingBeeperRequestId = nil
-        secretField.text = ""
+        codeField.text = ""
         applyLocalization()
         handleLoginTapped()
     }
@@ -389,82 +324,57 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
     @objc private func handleLoginTapped() {
         view.endEditing(true)
         let homeserver = SafeURL.normalizeHomeserver(homeserverField.text ?? "")
-        let username = (usernameField.text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-        let secret = (secretField.text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let email = (emailField.text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let code = (codeField.text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
         let isRTL = SessionStore.shared.isRTLPreferred()
 
-        if modeSegmented.selectedSegmentIndex == 0 {
-            if let activeReqId = pendingBeeperRequestId {
-                if secret.isEmpty {
-                    statusLabel.textColor = Theme.danger
-                    statusLabel.text = isRTL
-                        ? "أدخل رمز التحقق المرسل إلى بريدك."
-                        : "Enter the verification code sent to your email."
-                    return
-                }
-                setLoading(true)
-                statusLabel.textColor = Theme.textSecondary
+        if let activeReqId = pendingBeeperRequestId {
+            if code.isEmpty {
+                statusLabel.textColor = Theme.danger
                 statusLabel.text = isRTL
-                    ? "جارٍ التحقق من الرمز وإنشاء جهاز مستقل للآيباد..."
-                    : "Verifying code & creating dedicated iPad session..."
-                MatrixClient.shared.completeBeeperEmailLogin(homeserver: homeserver, requestId: activeReqId, code: secret) { [weak self] result in
-                    self?.handleAuthResult(result)
-                }
-            } else {
-                if username.isEmpty || !username.contains("@") {
-                    statusLabel.textColor = Theme.danger
-                    statusLabel.text = isRTL
-                        ? "أدخل بريدك الإلكتروني المسجل في Beeper أولاً."
-                        : "Enter your Beeper email address first."
-                    return
-                }
-                setLoading(true)
-                statusLabel.textColor = Theme.textSecondary
-                statusLabel.text = isRTL
-                    ? "جارٍ إرسال رمز التحقق إلى بريدك..."
-                    : "Sending verification code to your email..."
-                MatrixClient.shared.requestBeeperEmailCode(email: username) { [weak self] reqResult in
-                    guard let strongSelf = self else {
-                        return
-                    }
-                    strongSelf.setLoading(false)
-                    switch reqResult {
-                    case .failure(let err):
-                        strongSelf.statusLabel.textColor = Theme.danger
-                        strongSelf.statusLabel.text = err.readableMessage
-                    case .success(let reqId):
-                        strongSelf.pendingBeeperRequestId = reqId
-                        strongSelf.applyLocalization()
-                        strongSelf.statusLabel.textColor = Theme.success
-                        strongSelf.statusLabel.text = isRTL
-                            ? "تم إرسال رمز التحقق إلى \(username). أدخله في الحقل أعلاه ثم اضغط تأكيد."
-                            : "Verification code sent to \(username). Enter it above and tap Verify."
-                        strongSelf.secretField.becomeFirstResponder()
-                    }
-                }
+                    ? "أدخل رمز التحقق المرسل إلى بريدك."
+                    : "Enter the verification code sent to your email."
+                return
             }
-            return
-        }
-
-        if secret.isEmpty {
-            statusLabel.textColor = Theme.danger
-            statusLabel.text = "Please paste a Beeper Access Token (syt_...) or enter a password."
-            return
-        }
-
-        setLoading(true)
-        statusLabel.textColor = Theme.textSecondary
-
-        // Direct Access Token mode when username is empty OR token starts with syt_
-        if username.isEmpty || secret.hasPrefix("syt_") {
-            statusLabel.text = "Verifying token via /_matrix/client/v3/account/whoami..."
-            MatrixClient.shared.loginWithAccessToken(homeserver: homeserver, accessToken: secret) { [weak self] result in
+            setLoading(true)
+            statusLabel.textColor = Theme.textSecondary
+            statusLabel.text = isRTL
+                ? "جارٍ التحقق من الرمز وإنشاء جلسة الآيباد..."
+                : "Verifying code & creating dedicated iPad session..."
+            MatrixClient.shared.completeBeeperEmailLogin(homeserver: homeserver, requestId: activeReqId, code: code) { [weak self] result in
                 self?.handleAuthResult(result)
             }
         } else {
-            statusLabel.text = "Signing in via /_matrix/client/v3/login..."
-            MatrixClient.shared.loginWithPassword(homeserver: homeserver, username: username, password: secret) { [weak self] result in
-                self?.handleAuthResult(result)
+            if email.isEmpty || !email.contains("@") {
+                statusLabel.textColor = Theme.danger
+                statusLabel.text = isRTL
+                    ? "أدخل بريدك الإلكتروني المسجل في Beeper أولاً."
+                    : "Enter your Beeper email address first."
+                return
+            }
+            setLoading(true)
+            statusLabel.textColor = Theme.textSecondary
+            statusLabel.text = isRTL
+                ? "جارٍ إرسال رمز التحقق إلى بريدك..."
+                : "Sending verification code to your email..."
+            MatrixClient.shared.requestBeeperEmailCode(email: email) { [weak self] reqResult in
+                guard let strongSelf = self else {
+                    return
+                }
+                strongSelf.setLoading(false)
+                switch reqResult {
+                case .failure(let err):
+                    strongSelf.statusLabel.textColor = Theme.danger
+                    strongSelf.statusLabel.text = err.readableMessage
+                case .success(let reqId):
+                    strongSelf.pendingBeeperRequestId = reqId
+                    strongSelf.applyLocalization()
+                    strongSelf.statusLabel.textColor = Theme.success
+                    strongSelf.statusLabel.text = isRTL
+                        ? "تم إرسال رمز التحقق إلى \(email). أدخله في الحقل أعلاه ثم اضغط تأكيد."
+                        : "Verification code sent to \(email). Enter it above and tap Verify."
+                    strongSelf.codeField.becomeFirstResponder()
+                }
             }
         }
     }
@@ -486,7 +396,6 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
     private func setLoading(_ loading: Bool) {
         loginButton.isEnabled = !loading
         loginButton.alpha = loading ? 0.72 : 1.0
-        modeSegmented.isEnabled = !loading
         resendButton.isEnabled = !loading
         if loading {
             loginButton.setTitle("", for: .normal)
@@ -499,12 +408,12 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         if textField === homeserverField {
-            usernameField.becomeFirstResponder()
-        } else if textField === usernameField {
-            if modeSegmented.selectedSegmentIndex == 0 && pendingBeeperRequestId == nil {
+            emailField.becomeFirstResponder()
+        } else if textField === emailField {
+            if pendingBeeperRequestId == nil {
                 handleLoginTapped()
             } else {
-                secretField.becomeFirstResponder()
+                codeField.becomeFirstResponder()
             }
         } else {
             handleLoginTapped()

@@ -4,6 +4,8 @@
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/kdf.h>
+#include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -537,4 +539,183 @@ void crypto_4s_free_string(char *str) {
     if (str) {
         free(str);
     }
+}
+
+void crypto_4s_free_bytes(uint8_t *buf) {
+    if (buf) {
+        free(buf);
+    }
+}
+
+static char *b64url_encode_unpadded(const uint8_t *in_buf, size_t in_len) {
+    char *std = b64_encode_unpadded(in_buf, in_len);
+    if (!std) {
+        return NULL;
+    }
+    for (char *p = std; *p != '\0'; p++) {
+        if (*p == '+') *p = '-';
+        else if (*p == '/') *p = '_';
+    }
+    return std;
+}
+
+int32_t crypto_4s_decrypt_attachment(
+    const uint8_t *ciphertext,
+    size_t ciphertext_len,
+    const char *key_b64url,
+    const char *iv_b64,
+    const char *expected_sha256_b64,
+    uint8_t **out_plaintext,
+    size_t *out_plaintext_len
+) {
+    if (!ciphertext || !key_b64url || !iv_b64 || !out_plaintext || !out_plaintext_len) {
+        return 0;
+    }
+    *out_plaintext = NULL;
+    *out_plaintext_len = 0;
+
+    if (expected_sha256_b64 && expected_sha256_b64[0] != '\0') {
+        uint8_t *expected_hash = NULL;
+        size_t expected_len = 0;
+        if (!b64_decode_raw(expected_sha256_b64, &expected_hash, &expected_len) || expected_len != 32) {
+            free(expected_hash);
+            return 0;
+        }
+        uint8_t computed_hash[32];
+        unsigned int md_len = 0;
+        int hash_ok = EVP_Digest(ciphertext, ciphertext_len, computed_hash, &md_len, EVP_sha256(), NULL);
+        int match = (hash_ok == 1 && md_len == 32 && CRYPTO_memcmp(computed_hash, expected_hash, 32) == 0);
+        free(expected_hash);
+        if (!match) {
+            return 0;
+        }
+    }
+
+    uint8_t *key_raw = NULL;
+    uint8_t *iv_raw = NULL;
+    size_t key_len = 0;
+    size_t iv_len = 0;
+    int32_t ok = 0;
+
+    if (!b64_decode_raw(key_b64url, &key_raw, &key_len) || key_len != 32) {
+        goto cleanup;
+    }
+    if (!b64_decode_raw(iv_b64, &iv_raw, &iv_len) || iv_len != 16) {
+        goto cleanup;
+    }
+
+    uint8_t *plain = (uint8_t *)malloc(ciphertext_len + 16);
+    if (!plain) {
+        goto cleanup;
+    }
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        free(plain);
+        goto cleanup;
+    }
+
+    int len1 = 0;
+    int len2 = 0;
+    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_ctr(), NULL, key_raw, iv_raw) == 1 &&
+        EVP_DecryptUpdate(ctx, plain, &len1, ciphertext, (int)ciphertext_len) == 1 &&
+        EVP_DecryptFinal_ex(ctx, plain + len1, &len2) == 1) {
+        *out_plaintext = plain;
+        *out_plaintext_len = (size_t)(len1 + len2);
+        ok = 1;
+    } else {
+        free(plain);
+    }
+    EVP_CIPHER_CTX_free(ctx);
+
+cleanup:
+    if (key_raw) {
+        OPENSSL_cleanse(key_raw, key_len);
+        free(key_raw);
+    }
+    free(iv_raw);
+    return ok;
+}
+
+int32_t crypto_4s_encrypt_attachment(
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    uint8_t **out_ciphertext,
+    size_t *out_ciphertext_len,
+    char **out_key_b64url,
+    char **out_iv_b64,
+    char **out_sha256_b64
+) {
+    if (!plaintext || plaintext_len == 0 || !out_ciphertext || !out_ciphertext_len ||
+        !out_key_b64url || !out_iv_b64 || !out_sha256_b64) {
+        return 0;
+    }
+    *out_ciphertext = NULL;
+    *out_ciphertext_len = 0;
+    *out_key_b64url = NULL;
+    *out_iv_b64 = NULL;
+    *out_sha256_b64 = NULL;
+
+    uint8_t key[32];
+    uint8_t iv[16];
+    memset(iv, 0, sizeof(iv));
+    if (RAND_bytes(key, 32) != 1 || RAND_bytes(iv, 8) != 1) {
+        OPENSSL_cleanse(key, sizeof(key));
+        return 0;
+    }
+
+    uint8_t *cipher = (uint8_t *)malloc(plaintext_len + 16);
+    if (!cipher) {
+        OPENSSL_cleanse(key, sizeof(key));
+        return 0;
+    }
+
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        OPENSSL_cleanse(key, sizeof(key));
+        free(cipher);
+        return 0;
+    }
+
+    int len1 = 0;
+    int len2 = 0;
+    int enc_ok = (EVP_EncryptInit_ex(ctx, EVP_aes_256_ctr(), NULL, key, iv) == 1 &&
+                  EVP_EncryptUpdate(ctx, cipher, &len1, plaintext, (int)plaintext_len) == 1 &&
+                  EVP_EncryptFinal_ex(ctx, cipher + len1, &len2) == 1);
+    EVP_CIPHER_CTX_free(ctx);
+
+    if (!enc_ok) {
+        OPENSSL_cleanse(key, sizeof(key));
+        free(cipher);
+        return 0;
+    }
+
+    size_t cipher_len = (size_t)(len1 + len2);
+    uint8_t sha_raw[32];
+    unsigned int sha_len = 0;
+    if (EVP_Digest(cipher, cipher_len, sha_raw, &sha_len, EVP_sha256(), NULL) != 1 || sha_len != 32) {
+        OPENSSL_cleanse(key, sizeof(key));
+        free(cipher);
+        return 0;
+    }
+
+    char *key_str = b64url_encode_unpadded(key, 32);
+    char *iv_str = b64_encode_unpadded(iv, 16);
+    char *sha_str = b64_encode_unpadded(sha_raw, 32);
+    OPENSSL_cleanse(key, sizeof(key));
+
+    if (!key_str || !iv_str || !sha_str) {
+        free(key_str);
+        free(iv_str);
+        free(sha_str);
+        free(cipher);
+        return 0;
+    }
+
+    *out_ciphertext = cipher;
+    *out_ciphertext_len = cipher_len;
+    *out_key_b64url = key_str;
+    *out_iv_b64 = iv_str;
+    *out_sha256_b64 = sha_str;
+    return 1;
 }

@@ -76,5 +76,35 @@ char *crypto_4s_ed25519_sign_b64(
 );
 
 void crypto_4s_free_string(char *str);
+void crypto_4s_free_bytes(uint8_t *buf);
+
+/*
+ * Decrypts a Matrix v2 encrypted attachment (AES-256-CTR + SHA-256 check).
+ * Returns 1 on success and writes allocated buffer to *out_plaintext / *out_plaintext_len.
+ * Caller frees *out_plaintext with crypto_4s_free_bytes.
+ */
+int32_t crypto_4s_decrypt_attachment(
+    const uint8_t *ciphertext,
+    size_t ciphertext_len,
+    const char *key_b64url,
+    const char *iv_b64,
+    const char *expected_sha256_b64,
+    uint8_t **out_plaintext,
+    size_t *out_plaintext_len
+);
+
+/*
+ * Encrypts a Matrix v2 attachment with random 256-bit AES-CTR key & 64-bit nonce IV.
+ * Returns 1 on success. Caller frees outputs with crypto_4s_free_bytes / crypto_4s_free_string.
+ */
+int32_t crypto_4s_encrypt_attachment(
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    uint8_t **out_ciphertext,
+    size_t *out_ciphertext_len,
+    char **out_key_b64url,
+    char **out_iv_b64,
+    char **out_sha256_b64
+);
 
 #endif /* CRYPTO_4S_H */

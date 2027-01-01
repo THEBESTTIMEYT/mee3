@@ -232,6 +232,8 @@ final class SessionStore {
     private let txnCounterKey = "com.messenger.ios9.txn_counter"
     private let recoveryKeyKey = "com.messenger.ios9.recovery_key_4s"
     private let roomSummariesKey = "com.messenger.ios9.room_summaries"
+    private let pinnedRoomsKey = "com.messenger.ios9.pinned_rooms"
+    private let lastNotifiedTsKey = "com.messenger.ios9.last_notified_ts"
 
     private init() {
         // One-time reset of stale next_batch from older builds so all personal & group rooms resync cleanly.
@@ -259,6 +261,7 @@ final class SessionStore {
         defaults.removeObject(forKey: syncTokenKey)
         defaults.removeObject(forKey: recoveryKeyKey)
         defaults.removeObject(forKey: roomSummariesKey)
+        defaults.removeObject(forKey: lastNotifiedTsKey)
         defaults.synchronize()
     }
 
@@ -282,6 +285,70 @@ final class SessionStore {
 
     func loadRoomSummaries() -> [[String: Any]] {
         return (defaults.array(forKey: roomSummariesKey) as? [[String: Any]]) ?? []
+    }
+
+    func loadPinnedRoomIds() -> Set<String> {
+        let arr = (defaults.array(forKey: pinnedRoomsKey) as? [String]) ?? []
+        return Set(arr)
+    }
+
+    func isRoomPinned(_ roomId: String) -> Bool {
+        return loadPinnedRoomIds().contains(roomId)
+    }
+
+    @discardableResult
+    func togglePinRoom(_ roomId: String) -> Bool {
+        var set = loadPinnedRoomIds()
+        let nowPinned: Bool
+        if set.contains(roomId) {
+            set.remove(roomId)
+            nowPinned = false
+        } else {
+            set.insert(roomId)
+            nowPinned = true
+        }
+        defaults.set(Array(set), forKey: pinnedRoomsKey)
+        defaults.synchronize()
+        return nowPinned
+    }
+
+    func loadLastNotifiedTimestampMs() -> Int64 {
+        if let num = defaults.object(forKey: lastNotifiedTsKey) as? NSNumber {
+            return num.int64Value
+        }
+        return 0
+    }
+
+    func saveLastNotifiedTimestampMs(_ ts: Int64) {
+        defaults.set(NSNumber(value: ts), forKey: lastNotifiedTsKey)
+    }
+
+    private func wallpaperFileURL() -> URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return docs.appendingPathComponent("chat_wallpaper.jpg")
+    }
+
+    func saveWallpaperData(_ data: Data) {
+        guard let url = wallpaperFileURL() else {
+            return
+        }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func loadWallpaperData() -> Data? {
+        guard let url = wallpaperFileURL() else {
+            return nil
+        }
+        return try? Data(contentsOf: url)
+    }
+
+    func clearWallpaper() {
+        guard let url = wallpaperFileURL() else {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 
     func saveNextBatch(_ token: String) {

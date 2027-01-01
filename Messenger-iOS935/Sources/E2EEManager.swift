@@ -826,10 +826,135 @@ final class E2EEManager {
         return (imported, total, firstError)
     }
 
-    // MARK: - Outbound Megolm Encryption (Send Messages in Encrypted Rooms)
+    // MARK: - Matrix Encrypted Media Attachments (AES-256-CTR v2)
+    func encryptAttachmentData(_ plaintext: Data) -> (ciphertext: Data, fileDict: [String: Any])? {
+        guard !plaintext.isEmpty else {
+            return nil
+        }
+        var ctPtr: UnsafeMutablePointer<UInt8>? = nil
+        var ctLen: Int = 0
+        var keyPtr: UnsafeMutablePointer<CChar>? = nil
+        var ivPtr: UnsafeMutablePointer<CChar>? = nil
+        var shaPtr: UnsafeMutablePointer<CChar>? = nil
+
+        let ok: Int32 = plaintext.withUnsafeBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                return 0
+            }
+            return crypto_4s_encrypt_attachment(
+                base,
+                plaintext.count,
+                &ctPtr,
+                &ctLen,
+                &keyPtr,
+                &ivPtr,
+                &shaPtr
+            )
+        }
+        guard ok == 1,
+              let validCt = ctPtr,
+              let validKey = keyPtr,
+              let validIv = ivPtr,
+              let validSha = shaPtr else {
+            if let p = ctPtr { crypto_4s_free_bytes(p) }
+            if let k = keyPtr { crypto_4s_free_string(k) }
+            if let i = ivPtr { crypto_4s_free_string(i) }
+            if let s = shaPtr { crypto_4s_free_string(s) }
+            return nil
+        }
+
+        let cipherData = Data(bytes: validCt, count: ctLen)
+        let keyStr = String(cString: validKey)
+        let ivStr = String(cString: validIv)
+        let shaStr = String(cString: validSha)
+        crypto_4s_free_bytes(validCt)
+        crypto_4s_free_string(validKey)
+        crypto_4s_free_string(validIv)
+        crypto_4s_free_string(validSha)
+
+        let fileDict: [String: Any] = [
+            "v": "v2",
+            "key": [
+                "kty": "oct",
+                "key_ops": ["encrypt", "decrypt"],
+                "alg": "A256CTR",
+                "k": keyStr,
+                "ext": true
+            ],
+            "iv": ivStr,
+            "hashes": [
+                "sha256": shaStr
+            ]
+        ]
+        return (cipherData, fileDict)
+    }
+
+    func decryptAttachmentData(_ ciphertext: Data, fileInfo: [String: Any]) -> Data? {
+        guard let keyObj = fileInfo["key"] as? [String: Any],
+              let keyB64Url = keyObj["k"] as? String,
+              let ivB64 = fileInfo["iv"] as? String else {
+            return nil
+        }
+        let hashes = fileInfo["hashes"] as? [String: Any]
+        let expectedSha = (hashes?["sha256"] as? String) ?? ""
+
+        var ptPtr: UnsafeMutablePointer<UInt8>? = nil
+        var ptLen: Int = 0
+        let ok: Int32 = ciphertext.withUnsafeBytes { rawBuf -> Int32 in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                return 0
+            }
+            return keyB64Url.withCString { kPtr in
+                ivB64.withCString { iPtr in
+                    expectedSha.withCString { sPtr in
+                        return crypto_4s_decrypt_attachment(
+                            base,
+                            ciphertext.count,
+                            kPtr,
+                            iPtr,
+                            expectedSha.isEmpty ? nil : sPtr,
+                            &ptPtr,
+                            &ptLen
+                        )
+                    }
+                }
+            }
+        }
+        guard ok == 1, let validPt = ptPtr else {
+            if let p = ptPtr { crypto_4s_free_bytes(p) }
+            return nil
+        }
+        let plainData = Data(bytes: validPt, count: ptLen)
+        crypto_4s_free_bytes(validPt)
+        return plainData
+    }
+
+    // MARK: - Outbound Megolm Encryption (Send Messages & Media in Encrypted Rooms)
     func prepareAndEncryptMessage(
         roomId: String,
         body: String,
+        canUploadDevice: Bool = true,
+        canCrossSign: Bool = true,
+        completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
+    ) {
+        let textContent: [String: Any] = [
+            "msgtype": "m.text",
+            "body": body
+        ]
+        prepareAndEncryptContent(
+            roomId: roomId,
+            eventType: "m.room.message",
+            content: textContent,
+            canUploadDevice: canUploadDevice,
+            canCrossSign: canCrossSign,
+            completion: completion
+        )
+    }
+
+    func prepareAndEncryptContent(
+        roomId: String,
+        eventType: String,
+        content: [String: Any],
         canUploadDevice: Bool = true,
         canCrossSign: Bool = true,
         completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
@@ -907,9 +1032,10 @@ final class E2EEManager {
                                 case .failure(let uploadErr):
                                     completion(.failure(.crypto(message: "Device keys upload failed: \(uploadErr.readableMessage)")))
                                 case .success:
-                                    strongSelf.prepareAndEncryptMessage(
+                                    strongSelf.prepareAndEncryptContent(
                                         roomId: roomId,
-                                        body: body,
+                                        eventType: eventType,
+                                        content: content,
                                         canUploadDevice: false,
                                         canCrossSign: canCrossSign,
                                         completion: completion
@@ -919,7 +1045,7 @@ final class E2EEManager {
                         } else {
                             let mismatchNote = (myServerDev != nil) ? "key_mismatch" : "missing"
                             strongSelf.setTrustStatus("srv_\(mismatchNote)")
-                            completion(.failure(.crypto(message: "Device \(session.deviceId) keys are \(mismatchNote) on server. Make sure no other client shares this syt_ token.")))
+                            completion(.failure(.crypto(message: "Device \(session.deviceId) keys are \(mismatchNote) on server. Make sure no other client shares this session.")))
                         }
                         return
                     }
@@ -947,9 +1073,10 @@ final class E2EEManager {
                                 completion(.failure(csErr))
                             case .success(let signedOK):
                                 if signedOK {
-                                    strongSelf.prepareAndEncryptMessage(
+                                    strongSelf.prepareAndEncryptContent(
                                         roomId: roomId,
-                                        body: body,
+                                        eventType: eventType,
+                                        content: content,
                                         canUploadDevice: false,
                                         canCrossSign: false,
                                         completion: completion
@@ -989,12 +1116,9 @@ final class E2EEManager {
                     let finishEncryptAndReturn: () -> Void = {
                         strongSelf.lock.lock()
                         let eventPayload: [String: Any] = [
-                            "type": "m.room.message",
+                            "type": eventType,
                             "room_id": roomId,
-                            "content": [
-                                "msgtype": "m.text",
-                                "body": body
-                            ]
+                            "content": content
                         ]
                         guard let eventJSON = SafeJSON.encode(eventPayload),
                               let currentOutbound = strongSelf.outboundSessions[roomId] else {

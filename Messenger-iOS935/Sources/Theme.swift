@@ -39,17 +39,22 @@ enum Theme {
         UINavigationBar.appearance().barTintColor = surface
     }
 
-    static func formatTime(timestampMs: Int64) -> String {
+    static func formatTime(timestampMs: Int64, includeTimeForOlder: Bool = false) -> String {
         if timestampMs <= 0 {
             return ""
         }
         let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let isRTL = SessionStore.shared.isRTLPreferred()
+        formatter.amSymbol = isRTL ? "ص" : "AM"
+        formatter.pmSymbol = isRTL ? "م" : "PM"
+
         let calendar = Calendar.current
         if calendar.isDateInToday(date) {
-            formatter.dateFormat = "HH:mm"
+            formatter.dateFormat = "h:mm a"
         } else {
-            formatter.dateFormat = "MMM d"
+            formatter.dateFormat = includeTimeForOlder ? "MMM d, h:mm a" : "MMM d"
         }
         return formatter.string(from: date)
     }

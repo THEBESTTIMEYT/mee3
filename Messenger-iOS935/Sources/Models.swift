@@ -26,12 +26,20 @@ struct MatrixSession {
     }
 }
 
+enum MessageMediaKind: Int {
+    case text = 0
+    case image = 1
+    case video = 2
+    case audio = 3
+    case file = 4
+}
+
 struct MatrixMessage {
     let eventId: String
     let roomId: String
     let sender: String
     let senderDisplayName: String
-    let timestampMs: Int64
+    var timestampMs: Int64
     var body: String
     let isEncrypted: Bool
     var isDecrypted: Bool
@@ -39,6 +47,12 @@ struct MatrixMessage {
     let isOutgoing: Bool
     var sendState: MessageSendState
     let rawEvent: [String: Any]?
+    var mediaKind: MessageMediaKind
+    var mediaUrl: String?
+    var mediaMimeType: String?
+    var mediaFileInfo: [String: Any]?
+    var mediaDurationMs: Int
+    var mediaFileName: String?
 }
 
 enum MessageSendState: Int {
@@ -82,6 +96,7 @@ struct SyncBatchResult {
     let nextBatch: String
     let roomsUpdated: [MatrixRoom]
     let toDeviceCount: Int
+    let newIncomingMessages: [MatrixMessage]
 }
 
 enum MatrixClientError: Error {

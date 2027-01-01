@@ -11,14 +11,42 @@ final class MatrixClient {
     private var session: MatrixSession?
     private var roomCache: [String: MatrixRoom] = [:]
     private let avatarCache = NSCache<NSString, NSData>()
+    private let mediaDataCache = NSCache<NSString, NSData>()
     private let cacheLock = NSLock()
+    private var serverClockOffsetMs: Int64 = 0
+    private var hasServerClockOffset = false
+    var onIncomingMessages: (([MatrixMessage], [String: String]) -> Void)?
 
     private init() {
-        avatarCache.countLimit = 30
+        avatarCache.countLimit = 40
+        mediaDataCache.countLimit = 40
+        mediaDataCache.totalCostLimit = 32 * 1024 * 1024
     }
 
     var currentSession: MatrixSession? {
         return session
+    }
+
+    func currentServerAdjustedTimestampMs() -> Int64 {
+        let localNow = Int64(Date().timeIntervalSince1970 * 1000.0)
+        cacheLock.lock()
+        let offset = hasServerClockOffset ? serverClockOffsetMs : 0
+        cacheLock.unlock()
+        return localNow + offset
+    }
+
+    private func sortRoomsList(_ rooms: [MatrixRoom]) -> [MatrixRoom] {
+        let pinned = SessionStore.shared.loadPinnedRoomIds()
+        return rooms
+            .filter { !$0.isSpace }
+            .sorted { lhs, rhs in
+                let lp = pinned.contains(lhs.roomId)
+                let rp = pinned.contains(rhs.roomId)
+                if lp != rp {
+                    return lp
+                }
+                return lhs.lastTimestampMs > rhs.lastTimestampMs
+            }
     }
 
     func configure(with newSession: MatrixSession) {
@@ -484,6 +512,9 @@ final class MatrixClient {
                 let roomsObj = json["rooms"] as? [String: Any]
                 let joinMap = roomsObj?["join"] as? [String: Any] ?? [:]
                 let myUserId = strongSelf.session?.userId ?? ""
+                var newlyArrivedIncoming = [MatrixMessage]()
+                var roomNamesMap = [String: String]()
+                var newestIncrementalServerTs: Int64 = 0
 
                 strongSelf.cacheLock.lock()
                 for (roomId, rawRoomVal) in joinMap {
@@ -527,25 +558,49 @@ final class MatrixClient {
                        let timelineEvents = timelineObj["events"] as? [[String: Any]] {
                         // Also apply state events that arrived inside the timeline (e.g., name/avatar/member updates)
                         strongSelf.applyStateEvents(timelineEvents, to: &room)
-                        strongSelf.applyTimelineEvents(timelineEvents, to: &room, myUserId: myUserId)
+                        let added = strongSelf.applyTimelineEvents(timelineEvents, to: &room, myUserId: myUserId)
+                        if !isInitialSync {
+                            for msg in added {
+                                if msg.timestampMs > newestIncrementalServerTs {
+                                    newestIncrementalServerTs = msg.timestampMs
+                                }
+                                if !msg.isOutgoing {
+                                    newlyArrivedIncoming.append(msg)
+                                }
+                            }
+                        } else if let lastEvt = added.last, lastEvt.timestampMs > newestIncrementalServerTs {
+                            newestIncrementalServerTs = lastEvt.timestampMs
+                        }
                     }
 
                     strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
                     strongSelf.roomCache[roomId] = room
+                    roomNamesMap[roomId] = room.displayName
                 }
 
-                let sortedRooms = strongSelf.roomCache.values
-                    .filter { !$0.isSpace }
-                    .sorted { lhs, rhs in
-                        return lhs.lastTimestampMs > rhs.lastTimestampMs
+                if newestIncrementalServerTs > 0 {
+                    let localNow = Int64(Date().timeIntervalSince1970 * 1000.0)
+                    let diff = newestIncrementalServerTs - localNow
+                    // Calibrate optimistic clock offset when device clock differs from server UTC (e.g. manual iOS 9 clock offset)
+                    if abs(diff) <= 18_000_000 {
+                        strongSelf.serverClockOffsetMs = diff
+                        strongSelf.hasServerClockOffset = true
                     }
+                }
+
+                let sortedRooms = strongSelf.sortRoomsList(Array(strongSelf.roomCache.values))
                 strongSelf.persistRoomSummariesLocked(sortedRooms)
                 strongSelf.cacheLock.unlock()
+
+                if !newlyArrivedIncoming.isEmpty {
+                    strongSelf.onIncomingMessages?(newlyArrivedIncoming, roomNamesMap)
+                }
 
                 completion(.success(SyncBatchResult(
                     nextBatch: nextBatch,
                     roomsUpdated: sortedRooms,
-                    toDeviceCount: toDeviceCount
+                    toDeviceCount: toDeviceCount,
+                    newIncomingMessages: newlyArrivedIncoming
                 )))
             }
         }
@@ -553,11 +608,7 @@ final class MatrixClient {
 
     func cachedRooms() -> [MatrixRoom] {
         cacheLock.lock()
-        let sorted = roomCache.values
-            .filter { !$0.isSpace }
-            .sorted { lhs, rhs in
-                return lhs.lastTimestampMs > rhs.lastTimestampMs
-            }
+        let sorted = sortRoomsList(Array(roomCache.values))
         cacheLock.unlock()
         return sorted
     }
@@ -606,11 +657,7 @@ final class MatrixClient {
                         )
                     }
                 }
-                let sorted = strongSelf.roomCache.values
-                    .filter { !$0.isSpace }
-                    .sorted { lhs, rhs in
-                        return lhs.lastTimestampMs > rhs.lastTimestampMs
-                    }
+                let sorted = strongSelf.sortRoomsList(Array(strongSelf.roomCache.values))
                 strongSelf.persistRoomSummariesLocked(sorted)
                 strongSelf.cacheLock.unlock()
                 completion(sorted)
@@ -694,11 +741,7 @@ final class MatrixClient {
                     }
                     strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
                     strongSelf.roomCache[roomId] = room
-                    let sorted = strongSelf.roomCache.values
-                        .filter { !$0.isSpace }
-                        .sorted { lhs, rhs in
-                            return lhs.lastTimestampMs > rhs.lastTimestampMs
-                        }
+                    let sorted = strongSelf.sortRoomsList(Array(strongSelf.roomCache.values))
                     strongSelf.persistRoomSummariesLocked(sorted)
                     updatedRoom = room
                     strongSelf.cacheLock.unlock()
@@ -754,14 +797,10 @@ final class MatrixClient {
                     strongSelf.applyStateEvents(stateArr, to: &room)
                 }
                 strongSelf.applyStateEvents(chronological, to: &room)
-                strongSelf.applyTimelineEvents(chronological, to: &room, myUserId: myUserId)
+                _ = strongSelf.applyTimelineEvents(chronological, to: &room, myUserId: myUserId)
                 strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
                 strongSelf.roomCache[roomId] = room
-                let sorted = strongSelf.roomCache.values
-                    .filter { !$0.isSpace }
-                    .sorted { lhs, rhs in
-                        return lhs.lastTimestampMs > rhs.lastTimestampMs
-                    }
+                let sorted = strongSelf.sortRoomsList(Array(strongSelf.roomCache.values))
                 strongSelf.persistRoomSummariesLocked(sorted)
                 strongSelf.cacheLock.unlock()
                 completion(.success(room))
@@ -793,21 +832,18 @@ final class MatrixClient {
     ) {
         cacheLock.lock()
         if var room = roomCache[roomId] {
+            let alreadyHasReal = (realEventId != localTempId) && room.messages.contains(where: { $0.eventId == realEventId })
+            var localCopy: MatrixMessage? = nil
+            for msg in room.messages {
+                if msg.eventId == localTempId {
+                    localCopy = msg
+                    break
+                }
+            }
             var updated = [MatrixMessage]()
-            var alreadyHasReal = (realEventId != localTempId) && room.messages.contains(where: { $0.eventId == realEventId })
             for var msg in room.messages {
                 if msg.eventId == localTempId {
                     if alreadyHasReal {
-                        // Prefer preserving the local plaintext body if the echoed server copy failed decryption.
-                        let localBody = msg.body
-                        var idx = 0
-                        while idx < updated.count {
-                            if updated[idx].eventId == realEventId && !updated[idx].isDecrypted {
-                                updated[idx].body = localBody
-                                updated[idx].isDecrypted = true
-                            }
-                            idx += 1
-                        }
                         continue
                     }
                     msg = MatrixMessage(
@@ -822,9 +858,23 @@ final class MatrixClient {
                         decryptionError: failureReason ?? msg.decryptionError,
                         isOutgoing: msg.isOutgoing,
                         sendState: state,
-                        rawEvent: msg.rawEvent
+                        rawEvent: msg.rawEvent,
+                        mediaKind: msg.mediaKind,
+                        mediaUrl: msg.mediaUrl,
+                        mediaMimeType: msg.mediaMimeType,
+                        mediaFileInfo: msg.mediaFileInfo,
+                        mediaDurationMs: msg.mediaDurationMs,
+                        mediaFileName: msg.mediaFileName
                     )
-                    alreadyHasReal = true
+                } else if alreadyHasReal && msg.eventId == realEventId && !msg.isDecrypted, let localSrc = localCopy {
+                    msg.body = localSrc.body
+                    msg.isDecrypted = true
+                    msg.mediaKind = localSrc.mediaKind
+                    msg.mediaUrl = localSrc.mediaUrl
+                    msg.mediaMimeType = localSrc.mediaMimeType
+                    msg.mediaFileInfo = localSrc.mediaFileInfo
+                    msg.mediaDurationMs = localSrc.mediaDurationMs
+                    msg.mediaFileName = localSrc.mediaFileName
                 }
                 updated.append(msg)
             }
@@ -845,10 +895,18 @@ final class MatrixClient {
             if msg.isEncrypted && !msg.isDecrypted, let rawEvent = msg.rawEvent {
                 if let decrypted = E2EEManager.shared.decryptMegolmEvent(roomId: roomId, event: rawEvent) {
                     if let content = decrypted["content"] as? [String: Any],
-                       let body = content["body"] as? String {
-                        msg.body = body
-                        msg.isDecrypted = true
-                        msg.decryptionError = nil
+                       let parsed = buildMatrixMessage(
+                           eventId: msg.eventId,
+                           roomId: roomId,
+                           sender: msg.sender,
+                           senderName: msg.senderDisplayName,
+                           ts: msg.timestampMs,
+                           isEncrypted: true,
+                           isOutgoing: msg.isOutgoing,
+                           rawEvent: rawEvent,
+                           content: content
+                       ) {
+                        msg = parsed
                     }
                 }
             }
@@ -856,7 +914,7 @@ final class MatrixClient {
         }
         room.messages = updatedMessages
         if let lastMsg = updatedMessages.last {
-            room.lastMessagePreview = lastMsg.body
+            room.lastMessagePreview = previewText(for: lastMsg)
         }
         roomCache[roomId] = room
         cacheLock.unlock()
@@ -1088,16 +1146,260 @@ final class MatrixClient {
         }
     }
 
-    private func applyTimelineEvents(_ events: [[String: Any]], to room: inout MatrixRoom, myUserId: String) {
-        var existingIds = Set<String>()
-        for m in room.messages {
-            existingIds.insert(m.eventId)
+    private func parseMxcComponents(_ mxcUrl: String) -> (server: String, mediaId: String)? {
+        guard mxcUrl.hasPrefix("mxc://") else {
+            return nil
+        }
+        let withoutScheme = String(mxcUrl.dropFirst("mxc://".count))
+        guard let slashIdx = withoutScheme.firstIndex(of: "/") else {
+            return nil
+        }
+        let server = String(withoutScheme[..<slashIdx])
+        let mediaId = String(withoutScheme[withoutScheme.index(after: slashIdx)...])
+        if server.isEmpty || mediaId.isEmpty {
+            return nil
+        }
+        return (server, mediaId)
+    }
+
+    func downloadAndDecryptMedia(
+        mxcUrl: String,
+        encryptedFileInfo: [String: Any]?,
+        completion: @escaping (Data?) -> Void
+    ) {
+        if let cached = mediaDataCache.object(forKey: mxcUrl as NSString) {
+            completion(cached as Data)
+            return
+        }
+        guard let activeSession = self.session,
+              let parsed = parseMxcComponents(mxcUrl) else {
+            completion(nil)
+            return
+        }
+        let baseHS = SafeURL.normalizeHomeserver(activeSession.homeserver)
+        let encServer = SafeURL.encodePathComponent(parsed.server)
+        let encMedia = SafeURL.encodePathComponent(parsed.mediaId)
+        let token = activeSession.accessToken
+
+        let primaryUrl = "\(baseHS)/_matrix/client/v1/media/download/\(encServer)/\(encMedia)"
+        let fallbackUrl = "\(baseHS)/_matrix/media/v3/download/\(encServer)/\(encMedia)"
+
+        workQueue.async { [weak self] in
+            autoreleasepool {
+                let fetchBytes: (String) -> Data? = { urlStr -> Data? in
+                    var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+                    let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
+                        urlStr.withCString { urlPtr -> Int32 in
+                            token.withCString { tokPtr -> Int32 in
+                                return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 60, &response)
+                            }
+                        }
+                    }
+                    var outData: Data? = nil
+                    if ok == 1 && response.curl_code == 0 && response.http_status >= 200 && response.http_status < 300,
+                       let rawPtr = response.body, response.body_len > 0 {
+                        outData = Data(bytes: rawPtr, count: response.body_len)
+                    }
+                    curl_http_response_free(&response)
+                    return outData
+                }
+
+                guard let rawBytes = fetchBytes(primaryUrl) ?? fetchBytes(fallbackUrl) else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+
+                let finalData: Data?
+                if let encInfo = encryptedFileInfo {
+                    finalData = E2EEManager.shared.decryptAttachmentData(rawBytes, fileInfo: encInfo)
+                } else {
+                    finalData = rawBytes
+                }
+
+                if let validData = finalData, validData.count <= 12 * 1024 * 1024 {
+                    self?.mediaDataCache.setObject(validData as NSData, forKey: mxcUrl as NSString, cost: validData.count)
+                }
+                DispatchQueue.main.async {
+                    completion(finalData)
+                }
+            }
+        }
+    }
+
+    func uploadMediaData(
+        _ data: Data,
+        mimeType: String,
+        fileName: String,
+        isEncrypted: Bool,
+        completion: @escaping (Result<(mxcUrl: String, encryptedFile: [String: Any]?), MatrixClientError>) -> Void
+    ) {
+        guard let activeSession = self.session else {
+            completion(.failure(.notAuthenticated))
+            return
+        }
+        let baseHS = SafeURL.normalizeHomeserver(activeSession.homeserver)
+        let token = activeSession.accessToken
+
+        workQueue.async {
+            autoreleasepool {
+                var uploadData = data
+                var uploadContentType = mimeType
+                var fileDict: [String: Any]? = nil
+
+                if isEncrypted {
+                    guard let encrypted = E2EEManager.shared.encryptAttachmentData(data) else {
+                        DispatchQueue.main.async {
+                            completion(.failure(.crypto(message: "Failed to encrypt media attachment.")))
+                        }
+                        return
+                    }
+                    uploadData = encrypted.ciphertext
+                    uploadContentType = "application/octet-stream"
+                    fileDict = encrypted.fileDict
+                }
+
+                let encName = SafeURL.encodePathComponent(isEncrypted ? "attachment.bin" : fileName)
+                let uploadUrl = "\(baseHS)/_matrix/media/v3/upload?filename=\(encName)"
+
+                var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+                let ok: Int32 = uploadUrl.withCString { urlPtr in
+                    token.withCString { tokPtr in
+                        uploadContentType.withCString { ctPtr in
+                            uploadData.withUnsafeBytes { rawBuf -> Int32 in
+                                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                                    return 0
+                                }
+                                return curl_http_upload_bytes(urlPtr, tokPtr, ctPtr, base, uploadData.count, 90, &response)
+                            }
+                        }
+                    }
+                }
+
+                let status = response.http_status
+                let curlCode = response.curl_code
+                let bodyStr = response.body.map { String(cString: $0) } ?? ""
+                let errStr = response.error_msg.map { String(cString: $0) } ?? "Media upload failed"
+                curl_http_response_free(&response)
+
+                if ok == 0 || curlCode != 0 {
+                    DispatchQueue.main.async {
+                        completion(.failure(.network(code: curlCode, message: errStr)))
+                    }
+                    return
+                }
+                if status < 200 || status >= 300 {
+                    DispatchQueue.main.async {
+                        completion(.failure(.http(status: status, body: bodyStr)))
+                    }
+                    return
+                }
+                guard let parsed = SafeJSON.parseObject(bodyStr),
+                      let mxcUrl = parsed["content_uri"] as? String,
+                      !mxcUrl.isEmpty else {
+                    DispatchQueue.main.async {
+                        completion(.failure(.invalidJSON))
+                    }
+                    return
+                }
+
+                if var validFileDict = fileDict {
+                    validFileDict["url"] = mxcUrl
+                    fileDict = validFileDict
+                }
+                let finalFileDict = fileDict
+                DispatchQueue.main.async {
+                    completion(.success((mxcUrl: mxcUrl, encryptedFile: finalFileDict)))
+                }
+            }
+        }
+    }
+
+    private func previewText(for message: MatrixMessage) -> String {
+        switch message.mediaKind {
+        case .image: return "📷 Photo"
+        case .video: return "🎬 Video"
+        case .audio: return "🎤 Voice message"
+        case .file: return "📎 \(message.mediaFileName ?? "File")"
+        case .text: return message.body
+        }
+    }
+
+    private func buildMatrixMessage(
+        eventId: String,
+        roomId: String,
+        sender: String,
+        senderName: String,
+        ts: Int64,
+        isEncrypted: Bool,
+        isOutgoing: Bool,
+        rawEvent: [String: Any],
+        content: [String: Any]
+    ) -> MatrixMessage? {
+        let msgtype = (content["msgtype"] as? String) ?? "m.text"
+        let rawBody = (content["body"] as? String) ?? ""
+        let fileObj = content["file"] as? [String: Any]
+        let mediaUrl = (fileObj?["url"] as? String) ?? (content["url"] as? String)
+        let info = content["info"] as? [String: Any]
+        let mimeType = (info?["mimetype"] as? String) ?? (fileObj?["mimetype"] as? String)
+        let durationMs = (info?["duration"] as? NSNumber)?.intValue ?? 0
+
+        let mediaKind: MessageMediaKind
+        let displayBody: String
+        switch msgtype {
+        case "m.image":
+            mediaKind = .image
+            displayBody = rawBody.isEmpty ? "📷 Photo" : rawBody
+        case "m.video":
+            mediaKind = .video
+            displayBody = rawBody.isEmpty ? "🎬 Video" : rawBody
+        case "m.audio":
+            mediaKind = .audio
+            displayBody = rawBody.isEmpty ? "🎤 Voice message" : rawBody
+        case "m.file":
+            mediaKind = .file
+            displayBody = rawBody.isEmpty ? "📎 Attachment" : rawBody
+        default:
+            if rawBody.isEmpty {
+                return nil
+            }
+            mediaKind = .text
+            displayBody = rawBody
+        }
+
+        return MatrixMessage(
+            eventId: eventId,
+            roomId: roomId,
+            sender: sender,
+            senderDisplayName: senderName,
+            timestampMs: ts,
+            body: displayBody,
+            isEncrypted: isEncrypted,
+            isDecrypted: true,
+            decryptionError: nil,
+            isOutgoing: isOutgoing,
+            sendState: .sent,
+            rawEvent: rawEvent,
+            mediaKind: mediaKind,
+            mediaUrl: mediaUrl,
+            mediaMimeType: mimeType,
+            mediaFileInfo: fileObj,
+            mediaDurationMs: durationMs,
+            mediaFileName: rawBody.isEmpty ? nil : rawBody
+        )
+    }
+
+    @discardableResult
+    private func applyTimelineEvents(_ events: [[String: Any]], to room: inout MatrixRoom, myUserId: String) -> [MatrixMessage] {
+        var addedMessages = [MatrixMessage]()
+        var indexById = [String: Int]()
+        for (i, m) in room.messages.enumerated() {
+            indexById[m.eventId] = i
         }
 
         for ev in events {
             let type = (ev["type"] as? String) ?? ""
             let eventId = (ev["event_id"] as? String) ?? ""
-            if eventId.isEmpty || existingIds.contains(eventId) {
+            if eventId.isEmpty {
                 continue
             }
 
@@ -1114,58 +1416,68 @@ final class MatrixClient {
             let senderName = room.memberNames[sender] ?? sender
             let isOutgoing = (sender == myUserId)
 
+            if let existingIdx = indexById[eventId] {
+                if ts > 0 && room.messages[existingIdx].timestampMs != ts {
+                    room.messages[existingIdx].timestampMs = ts
+                }
+                if type == "m.room.encrypted" && !room.messages[existingIdx].isDecrypted {
+                    if let decrypted = E2EEManager.shared.decryptMegolmEvent(roomId: room.roomId, event: ev),
+                       let content = decrypted["content"] as? [String: Any],
+                       let parsed = buildMatrixMessage(
+                           eventId: eventId,
+                           roomId: room.roomId,
+                           sender: sender,
+                           senderName: senderName,
+                           ts: ts,
+                           isEncrypted: true,
+                           isOutgoing: isOutgoing,
+                           rawEvent: ev,
+                           content: content
+                       ) {
+                        room.messages[existingIdx] = parsed
+                    }
+                }
+                continue
+            }
+
             if type == "m.room.message" {
                 guard let content = ev["content"] as? [String: Any],
-                      let body = content["body"] as? String else {
+                      let msg = buildMatrixMessage(
+                          eventId: eventId,
+                          roomId: room.roomId,
+                          sender: sender,
+                          senderName: senderName,
+                          ts: ts,
+                          isEncrypted: false,
+                          isOutgoing: isOutgoing,
+                          rawEvent: ev,
+                          content: content
+                      ) else {
                     continue
                 }
-                let msg = MatrixMessage(
-                    eventId: eventId,
-                    roomId: room.roomId,
-                    sender: sender,
-                    senderDisplayName: senderName,
-                    timestampMs: ts,
-                    body: body,
-                    isEncrypted: false,
-                    isDecrypted: true,
-                    decryptionError: nil,
-                    isOutgoing: isOutgoing,
-                    sendState: .sent,
-                    rawEvent: ev
-                )
+                indexById[eventId] = room.messages.count
                 room.messages.append(msg)
-                existingIds.insert(eventId)
-                if ts >= room.lastTimestampMs {
-                    room.lastTimestampMs = ts
-                    room.lastMessagePreview = body
-                }
+                addedMessages.append(msg)
             } else if type == "m.room.encrypted" {
                 room.isEncrypted = true
                 if let decrypted = E2EEManager.shared.decryptMegolmEvent(roomId: room.roomId, event: ev) {
                     let decryptedType = (decrypted["type"] as? String) ?? ""
                     if decryptedType == "m.room.message",
                        let content = decrypted["content"] as? [String: Any],
-                       let body = content["body"] as? String {
-                        let msg = MatrixMessage(
-                            eventId: eventId,
-                            roomId: room.roomId,
-                            sender: sender,
-                            senderDisplayName: senderName,
-                            timestampMs: ts,
-                            body: body,
-                            isEncrypted: true,
-                            isDecrypted: true,
-                            decryptionError: nil,
-                            isOutgoing: isOutgoing,
-                            sendState: .sent,
-                            rawEvent: ev
-                        )
+                       let msg = buildMatrixMessage(
+                           eventId: eventId,
+                           roomId: room.roomId,
+                           sender: sender,
+                           senderName: senderName,
+                           ts: ts,
+                           isEncrypted: true,
+                           isOutgoing: isOutgoing,
+                           rawEvent: ev,
+                           content: content
+                       ) {
+                        indexById[eventId] = room.messages.count
                         room.messages.append(msg)
-                        existingIds.insert(eventId)
-                        if ts >= room.lastTimestampMs {
-                            room.lastTimestampMs = ts
-                            room.lastMessagePreview = body
-                        }
+                        addedMessages.append(msg)
                         continue
                     } else if decryptedType == "com.beeper.message_send_status",
                               let content = decrypted["content"] as? [String: Any] {
@@ -1190,14 +1502,17 @@ final class MatrixClient {
                     decryptionError: "Missing Megolm session key",
                     isOutgoing: isOutgoing,
                     sendState: .sent,
-                    rawEvent: ev
+                    rawEvent: ev,
+                    mediaKind: .text,
+                    mediaUrl: nil,
+                    mediaMimeType: nil,
+                    mediaFileInfo: nil,
+                    mediaDurationMs: 0,
+                    mediaFileName: nil
                 )
+                indexById[eventId] = room.messages.count
                 room.messages.append(msg)
-                existingIds.insert(eventId)
-                if ts >= room.lastTimestampMs {
-                    room.lastTimestampMs = ts
-                    room.lastMessagePreview = "Encrypted message"
-                }
+                addedMessages.append(msg)
             } else if type == "com.beeper.message_send_status" {
                 if let content = ev["content"] as? [String: Any] {
                     applyMessageSendStatus(content: content, to: &room)
@@ -1205,9 +1520,19 @@ final class MatrixClient {
             }
         }
 
-        room.messages.sort { lhs, rhs in
-            return lhs.timestampMs < rhs.timestampMs
+        let indexed = room.messages.enumerated().map { ($0.offset, $0.element) }
+        room.messages = indexed.sorted { lhs, rhs in
+            if lhs.1.timestampMs != rhs.1.timestampMs {
+                return lhs.1.timestampMs < rhs.1.timestampMs
+            }
+            return lhs.0 < rhs.0
+        }.map { $0.1 }
+
+        if let latest = room.messages.last, latest.timestampMs > 0 {
+            room.lastTimestampMs = latest.timestampMs
+            room.lastMessagePreview = latest.isDecrypted ? previewText(for: latest) : "Encrypted message"
         }
+        return addedMessages
     }
 
     private func applyMessageSendStatus(content: [String: Any], to room: inout MatrixRoom) {
@@ -1244,14 +1569,52 @@ final class MatrixClient {
         isEncrypted: Bool,
         completion: @escaping (Result<String, MatrixClientError>) -> Void
     ) {
+        let content: [String: Any] = [
+            "msgtype": "m.text",
+            "body": body
+        ]
+        sendEventContent(roomId: roomId, content: content, isEncrypted: isEncrypted, completion: completion)
+    }
+
+    func sendMediaMessage(
+        roomId: String,
+        msgtype: String,
+        body: String,
+        mxcUrl: String,
+        encryptedFile: [String: Any]?,
+        info: [String: Any],
+        isEncrypted: Bool,
+        extraContent: [String: Any]? = nil,
+        completion: @escaping (Result<String, MatrixClientError>) -> Void
+    ) {
+        var content: [String: Any] = [
+            "msgtype": msgtype,
+            "body": body,
+            "info": info
+        ]
+        if let encFile = encryptedFile {
+            content["file"] = encFile
+        } else {
+            content["url"] = mxcUrl
+        }
+        if let extras = extraContent {
+            for (k, v) in extras {
+                content[k] = v
+            }
+        }
+        sendEventContent(roomId: roomId, content: content, isEncrypted: isEncrypted, completion: completion)
+    }
+
+    private func sendEventContent(
+        roomId: String,
+        content: [String: Any],
+        isEncrypted: Bool,
+        completion: @escaping (Result<String, MatrixClientError>) -> Void
+    ) {
         let txnId = SessionStore.shared.nextTransactionId(prefix: "msg")
         let encodedRoomId = SafeURL.encodePathComponent(roomId)
 
         if !isEncrypted {
-            let content: [String: Any] = [
-                "msgtype": "m.text",
-                "body": body
-            ]
             guard let jsonStr = SafeJSON.encode(content) else {
                 completion(.failure(.invalidJSON))
                 return
@@ -1274,7 +1637,7 @@ final class MatrixClient {
 
         // Full E2EE outbound Megolm pipeline:
         // 1. Fetch joined members -> 2. Query device keys -> 3. Claim OTKs & sendToDevice m.room_key -> 4. olm_group_encrypt & PUT m.room.encrypted
-        E2EEManager.shared.prepareAndEncryptMessage(roomId: roomId, body: body) { [weak self] cryptoResult in
+        E2EEManager.shared.prepareAndEncryptContent(roomId: roomId, eventType: "m.room.message", content: content) { [weak self] cryptoResult in
             guard let strongSelf = self else {
                 return
             }

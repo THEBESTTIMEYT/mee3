@@ -24,6 +24,16 @@ int32_t curl_http_request(
     CurlHttpResponse *out_response
 );
 
+int32_t curl_http_upload_bytes(
+    const char *url,
+    const char *bearer_token,
+    const char *content_type,
+    const uint8_t *data,
+    size_t data_len,
+    int32_t timeout_seconds,
+    CurlHttpResponse *out_response
+);
+
 void curl_http_response_free(CurlHttpResponse *response);
 
 #endif /* CURL_BRIDGE_H */
