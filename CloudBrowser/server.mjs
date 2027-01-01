@@ -26,6 +26,9 @@ let bridgeReady = false;
 let bridgeError = '';
 let bridgeStartPromise = null;
 let browserRestartCount = 0;
+let callAudioActive = false;
+let lastStatusObj = null;
+let lastStatusAt = 0;
 const audioClients = new Set();
 
 process.on('uncaughtException', (err) => {
@@ -113,7 +116,7 @@ async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.c
     micFd = fs.openSync(FIFO_PATH, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
     const zeroFrame = Buffer.alloc(640, 0);
     silenceTimer = setInterval(() => {
-      if (!micFd || audioClients.size === 0) return;
+      if (!micFd || !callAudioActive || audioClients.size === 0) return;
       if (Date.now() - lastMicWriteAt > 80) {
         try { fs.writeSync(micFd, zeroFrame); } catch {}
       }
@@ -123,12 +126,25 @@ async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.c
     micFd = null;
   }
 
-  startParecLoop();
   startChromium(initialUrl);
   bridgeReady = true;
 }
 
+function setCallAudioActive(enabled) {
+  const next = !!enabled;
+  if (next === callAudioActive) return;
+  callAudioActive = next;
+  console.log('[audio] active =', callAudioActive);
+  if (callAudioActive) {
+    startParecLoop();
+  } else if (parecProc) {
+    try { parecProc.kill(); } catch {}
+    parecProc = null;
+  }
+}
+
 function startParecLoop() {
+  if (!callAudioActive) return;
   if (parecProc) {
     try { parecProc.kill(); } catch {}
   }
@@ -147,7 +163,7 @@ function startParecLoop() {
 
   let rxBuf = Buffer.alloc(0);
   parecProc.stdout.on('data', (chunk) => {
-    if (audioClients.size === 0) {
+    if (!callAudioActive || audioClients.size === 0) {
       rxBuf = Buffer.alloc(0);
       return;
     }
@@ -160,7 +176,10 @@ function startParecLoop() {
   });
   parecProc.on('error', (e) => console.error('parec error:', e));
   parecProc.on('exit', () => {
-    setTimeout(startParecLoop, 2500);
+    parecProc = null;
+    if (callAudioActive) {
+      setTimeout(startParecLoop, 2500);
+    }
   });
 }
 
@@ -182,6 +201,7 @@ function startChromium(initialUrl) {
     '--disable-component-update',
     '--disable-default-apps',
     '--disable-features=TranslateUI,MediaRouter,OptimizationHints',
+    '--disable-blink-features=AutomationControlled',
     '--js-flags=--max-old-space-size=160',
     '--disk-cache-size=16777216',
     '--media-cache-size=8388608',
@@ -744,7 +764,7 @@ function attachWsAudioSocket(socket) {
         socket.write(pong);
         continue;
       }
-      if (opcode === 0x02 && payload.length > 0 && micFd) {
+      if (opcode === 0x02 && payload.length > 0 && micFd && callAudioActive) {
         lastMicWriteAt = Date.now();
         try { fs.writeSync(micFd, payload); } catch {}
       }
@@ -791,7 +811,17 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ ok: true, status: 'starting', callerName: '', hasCallButtons: false, url: '', audioClients: audioClients.size }));
       return;
     }
+    const now = Date.now();
+    if (lastStatusObj && now - lastStatusAt < 1500) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...lastStatusObj, audioClients: audioClients.size }));
+      return;
+    }
     const st = await inspectPageState();
+    lastStatusObj = st;
+    lastStatusAt = Date.now();
+    const shouldStreamAudio = st.status === 'in_call' || st.status === 'ringing' || st.status === 'incoming_call';
+    setCallAudioActive(shouldStreamAudio);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(st));
     return;
@@ -827,6 +857,7 @@ const server = http.createServer(async (req, res) => {
       await navigateChromium(targetUrl);
     }
     if (uid && autoDial) {
+      setCallAudioActive(true);
       autoDialThread(uid, mode, gen).catch(() => {});
     } else {
       autoDialState = 'idle';
@@ -847,6 +878,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/answer' && req.method === 'POST') {
+    setCallAudioActive(true);
     const ok = await clickAcrossAllTabs(['answer', 'accept call', 'accept', 'رد', 'قبول', 'الرد'], false);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok }));
@@ -856,6 +888,7 @@ const server = http.createServer(async (req, res) => {
   if (reqUrl.pathname === '/hangup' && req.method === 'POST') {
     autoDialGen++;
     autoDialState = 'idle';
+    setCallAudioActive(false);
     const ok = await clickAcrossAllTabs(['leave call', 'end call', 'hang up', 'decline', 'ignore call', 'إنهاء المكالمة', 'مغادرة المكالمة', 'إنهاء', 'رفض'], true);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok }));
@@ -873,9 +906,14 @@ const server = http.createServer(async (req, res) => {
         const tabs = await listCdpTabs();
         const tab = pickBestTab(tabs, true);
         if (tab) {
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.max(0, x - 24), y: Math.max(0, y - 16), button: 'none' });
+          await sleep(45);
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.max(0, x - 5), y: Math.max(0, y - 3), button: 'none' });
+          await sleep(35);
           await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
-          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await sleep(40);
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+          await sleep(55);
           await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
         } else {
           await runCmd('xdotool', ['mousemove', '--sync', String(x), String(y), 'click', '1']);
