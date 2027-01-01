@@ -289,7 +289,9 @@ final class MatrixClient {
                 }
                 let emailPayload: [String: Any] = [
                     "request": requestId,
-                    "email": trimmedEmail
+                    "email": trimmedEmail,
+                    "appType": "bbctl",
+                    "onlyExistingAccounts": true
                 ]
                 guard let emailBody = SafeJSON.encode(emailPayload) else {
                     completion(.failure(.invalidJSON))
@@ -331,7 +333,9 @@ final class MatrixClient {
 
         let verifyPayload: [String: Any] = [
             "request": requestId,
-            "response": trimmedCode
+            "response": trimmedCode,
+            "appType": "bbctl",
+            "onlyExistingAccounts": true
         ]
         guard let verifyBody = SafeJSON.encode(verifyPayload) else {
             completion(.failure(.invalidJSON))
