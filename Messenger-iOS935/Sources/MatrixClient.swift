@@ -6,7 +6,7 @@ import Foundation
 final class MatrixClient {
     static let shared = MatrixClient()
 
-    private let workQueue = DispatchQueue(label: "com.messenger.ios9.matrix_http", qos: .userInitiated, attributes: .concurrent)
+    private let workQueue = DispatchQueue(label: "com.messenger.ios9.matrix_http", qos: .userInitiated)
     private let syncQueue = DispatchQueue(label: "com.messenger.ios9.matrix_sync", qos: .userInitiated)
     private var session: MatrixSession?
     private var roomCache: [String: MatrixRoom] = [:]
@@ -14,7 +14,7 @@ final class MatrixClient {
     private let cacheLock = NSLock()
 
     private init() {
-        avatarCache.countLimit = 80
+        avatarCache.countLimit = 30
     }
 
     var currentSession: MatrixSession? {
@@ -73,78 +73,90 @@ final class MatrixClient {
 
         let targetQueue = useSyncQueue ? syncQueue : workQueue
         targetQueue.async {
-            var response = CurlHttpResponse(
-                http_status: 0,
-                curl_code: 0,
-                body: nil,
-                body_len: 0,
-                error_msg: nil
-            )
+            autoreleasepool {
+                var response = CurlHttpResponse(
+                    http_status: 0,
+                    curl_code: 0,
+                    body: nil,
+                    body_len: 0,
+                    error_msg: nil
+                )
 
-            let ok: Int32 = method.withCString { methodPtr -> Int32 in
-                urlString.withCString { urlPtr -> Int32 in
-                    if let body = bodyJSON {
-                        return body.withCString { bodyPtr -> Int32 in
-                            if let authToken = token, !authToken.isEmpty {
-                                return authToken.withCString { tokenPtr -> Int32 in
-                                    return curl_http_request(methodPtr, urlPtr, tokenPtr, bodyPtr, timeoutSeconds, &response)
+                let ok: Int32 = method.withCString { methodPtr -> Int32 in
+                    urlString.withCString { urlPtr -> Int32 in
+                        if let body = bodyJSON {
+                            return body.withCString { bodyPtr -> Int32 in
+                                if let authToken = token, !authToken.isEmpty {
+                                    return authToken.withCString { tokenPtr -> Int32 in
+                                        return curl_http_request(methodPtr, urlPtr, tokenPtr, bodyPtr, timeoutSeconds, &response)
+                                    }
+                                } else {
+                                    return curl_http_request(methodPtr, urlPtr, nil, bodyPtr, timeoutSeconds, &response)
                                 }
-                            } else {
-                                return curl_http_request(methodPtr, urlPtr, nil, bodyPtr, timeoutSeconds, &response)
-                            }
-                        }
-                    } else {
-                        if let authToken = token, !authToken.isEmpty {
-                            return authToken.withCString { tokenPtr -> Int32 in
-                                return curl_http_request(methodPtr, urlPtr, tokenPtr, nil, timeoutSeconds, &response)
                             }
                         } else {
-                            return curl_http_request(methodPtr, urlPtr, nil, nil, timeoutSeconds, &response)
+                            if let authToken = token, !authToken.isEmpty {
+                                return authToken.withCString { tokenPtr -> Int32 in
+                                    return curl_http_request(methodPtr, urlPtr, tokenPtr, nil, timeoutSeconds, &response)
+                                }
+                            } else {
+                                return curl_http_request(methodPtr, urlPtr, nil, nil, timeoutSeconds, &response)
+                            }
                         }
                     }
                 }
-            }
 
-            let status = response.http_status
-            let curlCode = response.curl_code
-            let bodyStr: String
-            if let rawBody = response.body {
-                bodyStr = String(cString: rawBody)
-            } else {
-                bodyStr = ""
-            }
-            let errStr: String
-            if let rawErr = response.error_msg {
-                errStr = String(cString: rawErr)
-            } else {
-                errStr = "Request failed"
-            }
+                let status = response.http_status
+                let curlCode = response.curl_code
+                let bodyStr: String
+                if let rawBody = response.body {
+                    bodyStr = String(cString: rawBody)
+                } else {
+                    bodyStr = ""
+                }
+                let errStr: String
+                if let rawErr = response.error_msg {
+                    errStr = String(cString: rawErr)
+                } else {
+                    errStr = "Request failed"
+                }
 
-            curl_http_response_free(&response)
+                curl_http_response_free(&response)
 
-            DispatchQueue.main.async {
                 if ok == 0 || curlCode != 0 {
-                    completion(.failure(.network(code: curlCode, message: errStr)))
+                    DispatchQueue.main.async {
+                        completion(.failure(.network(code: curlCode, message: errStr)))
+                    }
                     return
                 }
                 if status < 200 || status >= 300 {
-                    completion(.failure(.http(status: status, body: bodyStr)))
+                    DispatchQueue.main.async {
+                        completion(.failure(.http(status: status, body: bodyStr)))
+                    }
                     return
                 }
                 if bodyStr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty {
-                    completion(.success([:]))
+                    DispatchQueue.main.async {
+                        completion(.success([:]))
+                    }
                     return
                 }
                 guard let parsed = SafeJSON.parseObject(bodyStr) else {
-                    completion(.failure(.invalidJSON))
+                    DispatchQueue.main.async {
+                        completion(.failure(.invalidJSON))
+                    }
                     return
                 }
                 if let errCode = parsed["errcode"] as? String {
                     let errMsg = (parsed["error"] as? String) ?? errCode
-                    completion(.failure(.apiError(code: errCode, message: errMsg)))
+                    DispatchQueue.main.async {
+                        completion(.failure(.apiError(code: errCode, message: errMsg)))
+                    }
                     return
                 }
-                completion(.success(parsed))
+                DispatchQueue.main.async {
+                    completion(.success(parsed))
+                }
             }
         }
     }
@@ -258,7 +270,7 @@ final class MatrixClient {
                 "room": [
                     "ephemeral": ["types": [String]()],
                     "account_data": ["types": [String]()],
-                    "timeline": ["limit": 25],
+                    "timeline": ["limit": 15],
                     "state": ["lazy_load_members": true]
                 ]
             ]
@@ -454,79 +466,81 @@ final class MatrixClient {
         let myUserId = activeSession.userId
 
         workQueue.async { [weak self] in
-            var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
-            let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
-                urlString.withCString { urlPtr -> Int32 in
-                    token.withCString { tokPtr -> Int32 in
-                        return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 30, &response)
-                    }
-                }
-            }
-            var bodyStr = ""
-            if let rawBody = response.body {
-                bodyStr = String(cString: rawBody)
-            }
-            let status = response.http_status
-            let curlCode = response.curl_code
-            curl_http_response_free(&response)
-
-            var updatedRoom: MatrixRoom? = nil
-            if ok == 1 && curlCode == 0 && status >= 200 && status < 300,
-               let data = bodyStr.data(using: .utf8),
-               let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
-               let stateEvents = parsed as? [[String: Any]],
-               let strongSelf = self {
-                strongSelf.cacheLock.lock()
-                var room = strongSelf.roomCache[roomId] ?? MatrixRoom(
-                    roomId: roomId,
-                    displayName: roomId,
-                    hasExplicitName: false,
-                    lastMessagePreview: "",
-                    lastTimestampMs: 0,
-                    unreadCount: 0,
-                    isEncrypted: false,
-                    isSpace: false,
-                    encryptionAlgorithm: nil,
-                    bridgeLabel: nil,
-                    avatarMxcUrl: nil,
-                    messages: [],
-                    memberNames: [:],
-                    memberAvatars: [:],
-                    heroIds: []
-                )
-                strongSelf.applyStateEvents(stateEvents, to: &room)
-                if room.bridgeLabel == nil {
-                    for ev in stateEvents {
-                        let sender = (ev["sender"] as? String) ?? ""
-                        if sender.contains("facebook") || sender.contains("meta") {
-                            room.bridgeLabel = "Messenger"
-                            break
-                        } else if sender.contains("whatsapp") {
-                            room.bridgeLabel = "WhatsApp"
-                            break
-                        } else if sender.contains("instagram") {
-                            room.bridgeLabel = "Instagram"
-                            break
-                        } else if sender.contains("telegram") {
-                            room.bridgeLabel = "Telegram"
-                            break
+            autoreleasepool {
+                var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+                let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
+                    urlString.withCString { urlPtr -> Int32 in
+                        token.withCString { tokPtr -> Int32 in
+                            return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 30, &response)
                         }
                     }
                 }
-                strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
-                strongSelf.roomCache[roomId] = room
-                let sorted = strongSelf.roomCache.values
-                    .filter { !$0.isSpace }
-                    .sorted { lhs, rhs in
-                        return lhs.lastTimestampMs > rhs.lastTimestampMs
-                    }
-                strongSelf.persistRoomSummariesLocked(sorted)
-                updatedRoom = room
-                strongSelf.cacheLock.unlock()
-            }
+                var bodyStr = ""
+                if let rawBody = response.body {
+                    bodyStr = String(cString: rawBody)
+                }
+                let status = response.http_status
+                let curlCode = response.curl_code
+                curl_http_response_free(&response)
 
-            DispatchQueue.main.async {
-                completion(updatedRoom)
+                var updatedRoom: MatrixRoom? = nil
+                if ok == 1 && curlCode == 0 && status >= 200 && status < 300,
+                   let data = bodyStr.data(using: .utf8),
+                   let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+                   let stateEvents = parsed as? [[String: Any]],
+                   let strongSelf = self {
+                    strongSelf.cacheLock.lock()
+                    var room = strongSelf.roomCache[roomId] ?? MatrixRoom(
+                        roomId: roomId,
+                        displayName: roomId,
+                        hasExplicitName: false,
+                        lastMessagePreview: "",
+                        lastTimestampMs: 0,
+                        unreadCount: 0,
+                        isEncrypted: false,
+                        isSpace: false,
+                        encryptionAlgorithm: nil,
+                        bridgeLabel: nil,
+                        avatarMxcUrl: nil,
+                        messages: [],
+                        memberNames: [:],
+                        memberAvatars: [:],
+                        heroIds: []
+                    )
+                    strongSelf.applyStateEvents(stateEvents, to: &room)
+                    if room.bridgeLabel == nil {
+                        for ev in stateEvents {
+                            let sender = (ev["sender"] as? String) ?? ""
+                            if sender.contains("facebook") || sender.contains("meta") {
+                                room.bridgeLabel = "Messenger"
+                                break
+                            } else if sender.contains("whatsapp") {
+                                room.bridgeLabel = "WhatsApp"
+                                break
+                            } else if sender.contains("instagram") {
+                                room.bridgeLabel = "Instagram"
+                                break
+                            } else if sender.contains("telegram") {
+                                room.bridgeLabel = "Telegram"
+                                break
+                            }
+                        }
+                    }
+                    strongSelf.finalizeRoomMetadata(&room, myUserId: myUserId)
+                    strongSelf.roomCache[roomId] = room
+                    let sorted = strongSelf.roomCache.values
+                        .filter { !$0.isSpace }
+                        .sorted { lhs, rhs in
+                            return lhs.lastTimestampMs > rhs.lastTimestampMs
+                        }
+                    strongSelf.persistRoomSummariesLocked(sorted)
+                    updatedRoom = room
+                    strongSelf.cacheLock.unlock()
+                }
+
+                DispatchQueue.main.async {
+                    completion(updatedRoom)
+                }
             }
         }
     }
