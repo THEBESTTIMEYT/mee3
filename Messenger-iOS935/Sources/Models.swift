@@ -99,9 +99,13 @@ enum MatrixClientError: Error {
         case .network(let code, let message):
             return "Network error (\(code)): \(message)"
         case .http(let status, let body):
-            if let obj = SafeJSON.parseObject(body),
-               let errMsg = (obj["errorMessage"] as? String) ?? (obj["error"] as? String) {
-                return "HTTP \(status): \(errMsg)"
+            if let obj = SafeJSON.parseObject(body) {
+                if let errMsg = (obj["errorMessage"] as? String) ?? (obj["error"] as? String) ?? (obj["message"] as? String) {
+                    return "HTTP \(status): \(errMsg)"
+                }
+                if let retries = obj["retries"] as? Int {
+                    return "HTTP \(status): Invalid verification code (\(retries) retries left)."
+                }
             }
             let trimmed = body.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
             if !trimmed.isEmpty {

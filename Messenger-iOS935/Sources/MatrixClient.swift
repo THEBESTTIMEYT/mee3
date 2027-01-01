@@ -281,10 +281,10 @@ final class MatrixClient {
             }
             switch startResult {
             case .failure(let err):
-                completion(.failure(err))
+                completion(.failure(.apiError(code: "EMAIL_STEP1", message: err.readableMessage)))
             case .success(let startJSON):
                 guard let requestId = startJSON["request"] as? String, !requestId.isEmpty else {
-                    completion(.failure(.apiError(code: "BEEPER_LOGIN", message: "Missing login request ID from api.beeper.com.")))
+                    completion(.failure(.apiError(code: "EMAIL_STEP1", message: "Missing login request ID from api.beeper.com.")))
                     return
                 }
                 let emailPayload: [String: Any] = [
@@ -304,7 +304,7 @@ final class MatrixClient {
                 ) { emailResult in
                     switch emailResult {
                     case .failure(let err):
-                        completion(.failure(err))
+                        completion(.failure(.apiError(code: "EMAIL_STEP2", message: err.readableMessage)))
                     case .success:
                         completion(.success(requestId))
                     }
@@ -350,7 +350,7 @@ final class MatrixClient {
             }
             switch respResult {
             case .failure(let err):
-                completion(.failure(err))
+                completion(.failure(.apiError(code: "EMAIL_VERIFY", message: err.readableMessage)))
             case .success(let json):
                 if let matrixObj = json["matrix"] as? [String: Any],
                    let directToken = matrixObj["accessToken"] as? String,
@@ -364,7 +364,8 @@ final class MatrixClient {
                     ?? (json["login_token"] as? String)
                     ?? (json["jwt"] as? String)
                 guard let validJWT = jwtToken, !validJWT.isEmpty else {
-                    completion(.failure(.apiError(code: "BEEPER_LOGIN", message: "Beeper verification succeeded but no login token was returned.")))
+                    let keysList = Array(json.keys).sorted().joined(separator: ",")
+                    completion(.failure(.apiError(code: "EMAIL_VERIFY", message: "No login token returned (keys: \(keysList)).")))
                     return
                 }
 
@@ -387,7 +388,7 @@ final class MatrixClient {
                 ) { matrixResult in
                     switch matrixResult {
                     case .failure(let err):
-                        completion(.failure(err))
+                        completion(.failure(.apiError(code: "MATRIX_JWT", message: err.readableMessage)))
                     case .success(let loginJSON):
                         guard let userId = loginJSON["user_id"] as? String,
                               let accessToken = loginJSON["access_token"] as? String else {

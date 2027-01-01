@@ -296,7 +296,7 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
                 secretLabel.text = "رمز التحقق المرسل للبريد"
                 secretField.placeholder = "أدخل الرمز المكون من 6 أرقام بعد وصوله"
                 secretField.isSecureTextEntry = false
-                secretField.keyboardType = .numberPad
+                secretField.keyboardType = .numbersAndPunctuation
                 let hasReq = (pendingBeeperRequestId != nil)
                 secretField.isEnabled = hasReq
                 secretField.alpha = hasReq ? 1.0 : 0.55
@@ -333,7 +333,7 @@ final class LoginVC: UIViewController, UITextFieldDelegate {
                 secretLabel.text = "Email Verification Code"
                 secretField.placeholder = "Enter 6-digit code after sending"
                 secretField.isSecureTextEntry = false
-                secretField.keyboardType = .numberPad
+                secretField.keyboardType = .numbersAndPunctuation
                 let hasReq = (pendingBeeperRequestId != nil)
                 secretField.isEnabled = hasReq
                 secretField.alpha = hasReq ? 1.0 : 0.55
