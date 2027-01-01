@@ -299,14 +299,21 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
                     : Theme.textSecondary
                 strongSelf.encryptionLabel.text = strongSelf.room.isEncrypted ? summary : "Unencrypted Matrix room"
             case .failure(let err):
-                strongSelf.markLocalMessage(tempId: tempId, state: .failed, realEventId: nil)
+                strongSelf.markLocalMessage(tempId: tempId, state: .failed, realEventId: nil, failureReason: err.readableMessage)
+                MatrixClient.shared.updateLocalMessageEventId(
+                    roomId: strongSelf.room.roomId,
+                    localTempId: tempId,
+                    realEventId: tempId,
+                    state: .failed,
+                    failureReason: err.readableMessage
+                )
                 strongSelf.encryptionLabel.textColor = Theme.danger
                 strongSelf.encryptionLabel.text = err.readableMessage
             }
         }
     }
 
-    private func markLocalMessage(tempId: String, state: MessageSendState, realEventId: String?) {
+    private func markLocalMessage(tempId: String, state: MessageSendState, realEventId: String?, failureReason: String? = nil) {
         var idx = 0
         while idx < room.messages.count {
             if room.messages[idx].eventId == tempId {
@@ -320,7 +327,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
                     body: old.body,
                     isEncrypted: old.isEncrypted,
                     isDecrypted: old.isDecrypted,
-                    decryptionError: old.decryptionError,
+                    decryptionError: failureReason ?? old.decryptionError,
                     isOutgoing: old.isOutgoing,
                     sendState: state,
                     rawEvent: old.rawEvent

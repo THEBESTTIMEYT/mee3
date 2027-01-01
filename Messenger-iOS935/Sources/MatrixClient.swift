@@ -618,11 +618,17 @@ final class MatrixClient {
         cacheLock.unlock()
     }
 
-    func updateLocalMessageEventId(roomId: String, localTempId: String, realEventId: String, state: MessageSendState) {
+    func updateLocalMessageEventId(
+        roomId: String,
+        localTempId: String,
+        realEventId: String,
+        state: MessageSendState,
+        failureReason: String? = nil
+    ) {
         cacheLock.lock()
         if var room = roomCache[roomId] {
             var updated = [MatrixMessage]()
-            var alreadyHasReal = room.messages.contains(where: { $0.eventId == realEventId })
+            var alreadyHasReal = (realEventId != localTempId) && room.messages.contains(where: { $0.eventId == realEventId })
             for var msg in room.messages {
                 if msg.eventId == localTempId {
                     if alreadyHasReal {
@@ -647,7 +653,7 @@ final class MatrixClient {
                         body: msg.body,
                         isEncrypted: msg.isEncrypted,
                         isDecrypted: msg.isDecrypted,
-                        decryptionError: msg.decryptionError,
+                        decryptionError: failureReason ?? msg.decryptionError,
                         isOutgoing: msg.isOutgoing,
                         sendState: state,
                         rawEvent: msg.rawEvent
