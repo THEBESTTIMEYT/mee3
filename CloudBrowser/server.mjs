@@ -8,7 +8,7 @@ const parsedPort = parseInt(process.env.PORT || '10000', 10);
 const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 10000;
 const BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
 const SCREEN_W = 800;
-const SCREEN_H = 540;
+const SCREEN_H = 600;
 const FIFO_PATH = '/tmp/virtmic.fifo';
 const CDP_PORT = 9222;
 
@@ -898,8 +898,11 @@ const server = http.createServer(async (req, res) => {
         lastJpegAt = 0;
       } else if (body.action === 'scroll') {
         const dy = Number(body.dy) || 0;
-        const deltaPx = dy < 0 ? -320 : 320;
+        const deltaPx = dy < 0 ? -360 : 360;
         const btn = dy < 0 ? '4' : '5';
+        const keyName = dy < 0 ? 'Page_Up' : 'Page_Down';
+        const domKey = dy < 0 ? 'PageUp' : 'PageDown';
+        const vk = dy < 0 ? 33 : 34;
         const cx = Math.round(SCREEN_W / 2);
         const cy = Math.round(SCREEN_H / 2);
         console.log('[input] scroll', deltaPx);
@@ -913,21 +916,42 @@ const server = http.createServer(async (req, res) => {
             deltaX: 0,
             deltaY: deltaPx,
           });
+          await cdpSendToTab(tab, 'Input.dispatchKeyEvent', {
+            type: 'keyDown',
+            key: domKey,
+            code: domKey,
+            windowsVirtualKeyCode: vk,
+          });
+          await cdpSendToTab(tab, 'Input.dispatchKeyEvent', {
+            type: 'keyUp',
+            key: domKey,
+            code: domKey,
+            windowsVirtualKeyCode: vk,
+          });
           await cdpEvalOnTab(tab, `(() => {
-            window.scrollBy(0, ${deltaPx});
+            const d = ${deltaPx};
+            window.scrollBy(0, d);
             const se = document.scrollingElement || document.documentElement || document.body;
-            if (se) se.scrollTop += ${deltaPx};
+            if (se) se.scrollTop += d;
             const els = Array.from(document.querySelectorAll('div, main, section, [role="dialog"]'));
             for (const el of els) {
               const st = getComputedStyle(el);
               if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20) {
-                el.scrollTop += ${deltaPx};
+                el.scrollTop += d;
               }
+            }
+            if (d > 0) {
+              const btns = Array.from(document.querySelectorAll('[role="button"], button, a')).filter((b) => {
+                const t = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();
+                return t.includes('skip') || t.includes('continue') || t.includes('not now') || t.includes('تخطي') || t.includes('متابعة') || t.includes('ليس الآن');
+              });
+              if (btns.length > 0) btns[btns.length - 1].scrollIntoView({ block: 'center' });
             }
             return true;
           })()`);
         }
         await runCmd('xdotool', ['mousemove', '--sync', String(cx), String(cy), 'click', '--repeat', '6', btn]);
+        await runCmd('xdotool', ['key', keyName]);
         lastJpegAt = 0;
       } else if (body.action === 'open' && body.url) {
         await navigateChromium(String(body.url));
@@ -945,17 +969,33 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud Messenger</title></head>
 <body style="margin:0;background:#111;color:#fff;font-family:sans-serif;text-align:center;">
-<div style="padding:8px;background:#1f2937">Messenger Cloud Browser Ready (${SCREEN_W}x${SCREEN_H}) &middot; Open inside the iPad app for 2-way voice</div>
-<img id="scr" src="/screen.jpg" style="max-width:100%;height:auto;cursor:pointer"/>
+<div style="padding:8px;background:#1f2937;display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap">
+  <span>Cloud Messenger (${SCREEN_W}x${SCREEN_H})</span>
+  <button onclick="send({action:'scroll',dy:-3})">Scroll Up</button>
+  <button onclick="send({action:'scroll',dy:3})">Scroll Down</button>
+  <button onclick="send({action:'key',key:'Return'})">Enter</button>
+  <button onclick="send({action:'open',url:'https://www.messenger.com/'})">Open Messenger</button>
+</div>
+<img id="scr" style="max-width:100%;height:auto;cursor:pointer;display:block;margin:8px auto"/>
 <script>
+var tok=new URLSearchParams(location.search).get('token')||'';
+var q=tok?'?token='+encodeURIComponent(tok)+'&':'?';
 var img=document.getElementById('scr');
-setInterval(function(){img.src='/screen.jpg?t='+Date.now();},600);
+function refresh(){img.src='/screen.jpg'+q+'t='+Date.now();}
+function send(body){
+  var xh=new XMLHttpRequest();
+  xh.open('POST','/input'+(tok?'?token='+encodeURIComponent(tok):''),true);
+  xh.setRequestHeader('Content-Type','application/json');
+  xh.onload=function(){setTimeout(refresh,150);};
+  xh.send(JSON.stringify(body));
+}
+refresh();
+setInterval(refresh,600);
 img.onclick=function(e){
   var r=img.getBoundingClientRect();
-  var x=(e.clientX-r.left)*(${SCREEN_W}/r.width);
-  var y=(e.clientY-r.top)*(${SCREEN_H}/r.height);
-  var xh=new XMLHttpRequest();xh.open('POST','/input',true);xh.setRequestHeader('Content-Type','application/json');
-  xh.send(JSON.stringify({action:'click',x:x,y:y}));
+  var x=(e.clientX-r.left)*(img.naturalWidth/r.width);
+  var y=(e.clientY-r.top)*(img.naturalHeight/r.height);
+  send({action:'click',x:x,y:y});
 };
 </script></body></html>`);
 });
