@@ -1226,6 +1226,21 @@ final class MatrixClient {
         }
     }
 
+    func uploadKeySignatures(payload: [String: Any], completion: @escaping (Result<Void, MatrixClientError>) -> Void) {
+        guard let body = SafeJSON.encode(payload) else {
+            completion(.failure(.invalidJSON))
+            return
+        }
+        performRequest(method: "POST", path: "/_matrix/client/v3/keys/signatures/upload", bodyJSON: body) { result in
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success:
+                completion(.success(()))
+            }
+        }
+    }
+
     func fetchAccountData(type: String, completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void) {
         guard let activeSession = self.session else {
             completion(.failure(.notAuthenticated))

@@ -62,6 +62,19 @@ char *crypto_4s_decrypt_backup_session_diag(
     int32_t *out_stage
 );
 
+/*
+ * Signs a canonical JSON UTF-8 message using a Base64-encoded 32-byte Ed25519 seed
+ * (e.g., decrypted m.cross_signing.self_signing private key).
+ * Writes newly allocated unpadded Base64 public key to *out_pubkey_b64 (if non-NULL)
+ * and returns newly allocated unpadded Base64 64-byte signature, or NULL on error.
+ * Caller frees both returned strings with crypto_4s_free_string.
+ */
+char *crypto_4s_ed25519_sign_b64(
+    const char *seed_b64,
+    const char *message,
+    char **out_pubkey_b64
+);
+
 void crypto_4s_free_string(char *str);
 
 #endif /* CRYPTO_4S_H */

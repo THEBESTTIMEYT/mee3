@@ -438,6 +438,98 @@ char *crypto_4s_decrypt_backup_session(
     );
 }
 
+static char *b64_encode_unpadded(const uint8_t *in_buf, size_t in_len) {
+    if (!in_buf || in_len == 0) {
+        return NULL;
+    }
+    size_t max_len = ((in_len + 2) / 3) * 4;
+    char *out = (char *)malloc(max_len + 1);
+    if (!out) {
+        return NULL;
+    }
+    int encoded = EVP_EncodeBlock((unsigned char *)out, in_buf, (int)in_len);
+    if (encoded < 0) {
+        free(out);
+        return NULL;
+    }
+    while (encoded > 0 && out[encoded - 1] == '=') {
+        encoded--;
+    }
+    out[encoded] = '\0';
+    return out;
+}
+
+char *crypto_4s_ed25519_sign_b64(
+    const char *seed_b64,
+    const char *message,
+    char **out_pubkey_b64
+) {
+    if (out_pubkey_b64) {
+        *out_pubkey_b64 = NULL;
+    }
+    if (!seed_b64 || !message) {
+        return NULL;
+    }
+
+    uint8_t *seed_raw = NULL;
+    size_t seed_len = 0;
+    if (!b64_decode_raw(seed_b64, &seed_raw, &seed_len) || seed_len != 32) {
+        free(seed_raw);
+        return NULL;
+    }
+
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed_raw, 32);
+    OPENSSL_cleanse(seed_raw, seed_len);
+    free(seed_raw);
+    if (!pkey) {
+        return NULL;
+    }
+
+    char *sig_b64 = NULL;
+    char *pub_b64 = NULL;
+    EVP_MD_CTX *mdctx = NULL;
+
+    uint8_t pub_raw[32];
+    size_t pub_len = sizeof(pub_raw);
+    if (EVP_PKEY_get_raw_public_key(pkey, pub_raw, &pub_len) != 1 || pub_len != 32) {
+        goto cleanup;
+    }
+    pub_b64 = b64_encode_unpadded(pub_raw, 32);
+    if (!pub_b64) {
+        goto cleanup;
+    }
+
+    mdctx = EVP_MD_CTX_new();
+    if (!mdctx) {
+        goto cleanup;
+    }
+
+    size_t msg_len = strlen(message);
+    uint8_t sig_raw[64];
+    size_t sig_len = sizeof(sig_raw);
+    if (EVP_DigestSignInit(mdctx, NULL, NULL, NULL, pkey) == 1 &&
+        EVP_DigestSign(mdctx, sig_raw, &sig_len, (const unsigned char *)message, msg_len) == 1 &&
+        sig_len == 64) {
+        sig_b64 = b64_encode_unpadded(sig_raw, 64);
+    }
+
+cleanup:
+    if (mdctx) {
+        EVP_MD_CTX_free(mdctx);
+    }
+    EVP_PKEY_free(pkey);
+    if (sig_b64) {
+        if (out_pubkey_b64) {
+            *out_pubkey_b64 = pub_b64;
+        } else {
+            free(pub_b64);
+        }
+    } else {
+        free(pub_b64);
+    }
+    return sig_b64;
+}
+
 void crypto_4s_free_string(char *str) {
     if (str) {
         free(str);

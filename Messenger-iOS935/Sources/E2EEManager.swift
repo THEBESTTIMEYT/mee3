@@ -12,6 +12,8 @@ final class E2EEManager {
     private let inboundSessionsKey = "com.messenger.ios9.megolm_inbound_sessions"
     private let sharedDevicesKey = "com.messenger.ios9.megolm_shared_devices"
     private let uploadedKeysFlag = "com.messenger.ios9.device_keys_uploaded"
+    private let uploadedKeysIdentityKey = "com.messenger.ios9.uploaded_keys_identity"
+    private let crossSignedIdentityKey = "com.messenger.ios9.cross_signed_identity"
 
     private var activeSession: MatrixSession?
     private var accountHandle: UnsafeMutableRawPointer?
@@ -62,6 +64,8 @@ final class E2EEManager {
         defaults.removeObject(forKey: inboundSessionsKey)
         defaults.removeObject(forKey: sharedDevicesKey)
         defaults.removeObject(forKey: uploadedKeysFlag)
+        defaults.removeObject(forKey: uploadedKeysIdentityKey)
+        defaults.removeObject(forKey: crossSignedIdentityKey)
         defaults.synchronize()
         lock.unlock()
     }
@@ -125,30 +129,47 @@ final class E2EEManager {
         }
     }
 
+    private func currentIdentityTagLocked(_ session: MatrixSession) -> String {
+        return "\(session.userId)|\(session.deviceId)|\(identityEd25519)"
+    }
+
+    private func unsignedDeviceKeysLocked(session: MatrixSession) -> [String: Any] {
+        return [
+            "user_id": session.userId,
+            "device_id": session.deviceId,
+            "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
+            "keys": [
+                "curve25519:\(session.deviceId)": identityCurve25519,
+                "ed25519:\(session.deviceId)": identityEd25519
+            ]
+        ]
+    }
+
     // MARK: - Device Identity & One-Time Key Upload
-    func uploadKeysIfNeeded(forceOneTimeKeys: Bool) {
+    func uploadKeysIfNeeded(
+        forceOneTimeKeys: Bool,
+        forceDeviceKeys: Bool = false,
+        completion: ((Result<Void, MatrixClientError>) -> Void)? = nil
+    ) {
         lock.lock()
         guard let session = activeSession,
               let acct = accountHandle,
               !identityCurve25519.isEmpty,
               !identityEd25519.isEmpty else {
             lock.unlock()
+            completion?(.failure(.notAuthenticated))
             return
         }
 
-        let alreadyUploaded = defaults.bool(forKey: uploadedKeysFlag)
+        let identityTag = currentIdentityTagLocked(session)
+        let savedTag = defaults.string(forKey: uploadedKeysIdentityKey) ?? ""
+        let alreadyUploaded = defaults.bool(forKey: uploadedKeysFlag) && savedTag == identityTag
+        let needDeviceKeys = !alreadyUploaded || forceDeviceKeys
+        let needOTKs = needDeviceKeys || forceOneTimeKeys
         var payload = [String: Any]()
 
-        if !alreadyUploaded {
-            var deviceKeys: [String: Any] = [
-                "user_id": session.userId,
-                "device_id": session.deviceId,
-                "algorithms": ["m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2"],
-                "keys": [
-                    "curve25519:\(session.deviceId)": identityCurve25519,
-                    "ed25519:\(session.deviceId)": identityEd25519
-                ]
-            ]
+        if needDeviceKeys {
+            var deviceKeys = unsignedDeviceKeysLocked(session: session)
             let canonical = CanonicalJSON.stringify(deviceKeys)
             if let sig = signWithAccountLocked(canonical) {
                 deviceKeys["signatures"] = [
@@ -160,7 +181,7 @@ final class E2EEManager {
             }
         }
 
-        if !alreadyUploaded || forceOneTimeKeys {
+        if needOTKs {
             olm_bridge_account_generate_otks(acct, 25)
             if let otkCStr = olm_bridge_account_one_time_keys(acct) {
                 let otkJSON = String(cString: otkCStr)
@@ -185,22 +206,188 @@ final class E2EEManager {
                     }
                 }
             }
-            olm_bridge_account_mark_keys_published(acct)
             persistAccountLocked()
         }
         lock.unlock()
 
         if payload.isEmpty {
+            if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
+               !savedRecovery.isEmpty,
+               defaults.string(forKey: crossSignedIdentityKey) != identityTag {
+                crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
+                    completion?(.success(()))
+                }
+            } else {
+                completion?(.success(()))
+            }
             return
         }
 
         MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: payload) { [weak self] result in
             guard let strongSelf = self else {
+                completion?(.failure(.notAuthenticated))
                 return
             }
-            if case .success = result {
+            switch result {
+            case .failure(let err):
+                completion?(.failure(err))
+            case .success:
+                strongSelf.lock.lock()
+                if needOTKs, let activeAcct = strongSelf.accountHandle {
+                    olm_bridge_account_mark_keys_published(activeAcct)
+                    strongSelf.persistAccountLocked()
+                }
                 strongSelf.defaults.set(true, forKey: strongSelf.uploadedKeysFlag)
+                strongSelf.defaults.set(identityTag, forKey: strongSelf.uploadedKeysIdentityKey)
                 strongSelf.defaults.synchronize()
+                strongSelf.lock.unlock()
+
+                if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
+                   !savedRecovery.isEmpty,
+                   strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != identityTag {
+                    strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
+                        completion?(.success(()))
+                    }
+                } else {
+                    completion?(.success(()))
+                }
+            }
+        }
+    }
+
+    // MARK: - Matrix Cross-Signing via 4S Recovery Key
+    func crossSignCurrentDevice(
+        recoveryKeyInput: String,
+        completion: @escaping (Result<Bool, MatrixClientError>) -> Void
+    ) {
+        let cleaned = recoveryKeyInput.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            completion(.success(false))
+            return
+        }
+
+        lock.lock()
+        guard let session = activeSession,
+              !identityCurve25519.isEmpty,
+              !identityEd25519.isEmpty else {
+            lock.unlock()
+            completion(.failure(.notAuthenticated))
+            return
+        }
+        let identityTag = currentIdentityTagLocked(session)
+        lock.unlock()
+
+        var raw4SKey = [UInt8](repeating: 0, count: 32)
+        let decodeOK = cleaned.withCString { keyCStr in
+            raw4SKey.withUnsafeMutableBufferPointer { bufPtr in
+                crypto_4s_decode_recovery_key(keyCStr, bufPtr.baseAddress, 32)
+            }
+        }
+        if decodeOK != 1 {
+            completion(.failure(.crypto(message: "Invalid Base58 Recovery Key.")))
+            return
+        }
+
+        MatrixClient.shared.fetchAccountData(type: "m.cross_signing.self_signing") { [weak self] accountResult in
+            guard let strongSelf = self else {
+                completion(.failure(.notAuthenticated))
+                return
+            }
+            switch accountResult {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let secretData):
+                guard let encryptedMap = secretData["encrypted"] as? [String: Any], !encryptedMap.isEmpty else {
+                    completion(.success(false))
+                    return
+                }
+
+                var decryptedSeed: String? = nil
+                for (_, rawEntry) in encryptedMap {
+                    guard let entryObj = rawEntry as? [String: Any],
+                          let ivB64 = entryObj["iv"] as? String,
+                          let ciphertextB64 = entryObj["ciphertext"] as? String,
+                          let macB64 = entryObj["mac"] as? String else {
+                        continue
+                    }
+                    let seedPtr: UnsafeMutablePointer<CChar>? = raw4SKey.withUnsafeBufferPointer { keyBuf -> UnsafeMutablePointer<CChar>? in
+                        ivB64.withCString { ivPtr -> UnsafeMutablePointer<CChar>? in
+                            ciphertextB64.withCString { ctPtr -> UnsafeMutablePointer<CChar>? in
+                                macB64.withCString { macPtr -> UnsafeMutablePointer<CChar>? in
+                                    return crypto_4s_decrypt_secret(
+                                        keyBuf.baseAddress,
+                                        "m.cross_signing.self_signing",
+                                        ivPtr,
+                                        ctPtr,
+                                        macPtr
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if let validPtr = seedPtr {
+                        decryptedSeed = String(cString: validPtr).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                        crypto_4s_free_string(validPtr)
+                        break
+                    }
+                }
+
+                guard let selfSigningSeedB64 = decryptedSeed, !selfSigningSeedB64.isEmpty else {
+                    completion(.success(false))
+                    return
+                }
+
+                strongSelf.lock.lock()
+                var deviceKeys = strongSelf.unsignedDeviceKeysLocked(session: session)
+                let canonical = CanonicalJSON.stringify(deviceKeys)
+                let selfSig = strongSelf.signWithAccountLocked(canonical)
+                strongSelf.lock.unlock()
+
+                var pubPtr: UnsafeMutablePointer<CChar>? = nil
+                let crossSigPtr: UnsafeMutablePointer<CChar>? = selfSigningSeedB64.withCString { seedPtr in
+                    canonical.withCString { msgPtr in
+                        crypto_4s_ed25519_sign_b64(seedPtr, msgPtr, &pubPtr)
+                    }
+                }
+                guard let validCrossSigPtr = crossSigPtr, let validPubPtr = pubPtr else {
+                    if let p = pubPtr {
+                        crypto_4s_free_string(p)
+                    }
+                    if let s = crossSigPtr {
+                        crypto_4s_free_string(s)
+                    }
+                    completion(.failure(.crypto(message: "Failed to sign device with self-signing key.")))
+                    return
+                }
+                let crossSig = String(cString: validCrossSigPtr)
+                let selfSigningPub = String(cString: validPubPtr)
+                crypto_4s_free_string(validCrossSigPtr)
+                crypto_4s_free_string(validPubPtr)
+
+                var sigMap = [String: String]()
+                if let validSelfSig = selfSig {
+                    sigMap["ed25519:\(session.deviceId)"] = validSelfSig
+                }
+                sigMap["ed25519:\(selfSigningPub)"] = crossSig
+                deviceKeys["signatures"] = [session.userId: sigMap]
+
+                let uploadPayload: [String: Any] = [
+                    session.userId: [
+                        session.deviceId: deviceKeys
+                    ]
+                ]
+                MatrixClient.shared.uploadKeySignatures(payload: uploadPayload) { uploadResult in
+                    switch uploadResult {
+                    case .failure(let err):
+                        completion(.failure(err))
+                    case .success:
+                        strongSelf.lock.lock()
+                        strongSelf.defaults.set(identityTag, forKey: strongSelf.crossSignedIdentityKey)
+                        strongSelf.defaults.synchronize()
+                        strongSelf.lock.unlock()
+                        completion(.success(true))
+                    }
+                }
             }
         }
     }
@@ -412,10 +599,13 @@ final class E2EEManager {
                                     backupPrivKeyB64: backupPrivKeyB64,
                                     backupResponse: keysObj
                                 )
-                                if summary.imported == 0 && summary.total > 0 {
-                                    completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them (\(backupAlg), err: \(summary.firstError)).")))
-                                } else {
-                                    completion(.success(summary.imported))
+                                // Ensure device keys are published and cross-signed with m.cross_signing.self_signing.
+                                strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: false, forceDeviceKeys: false) { _ in
+                                    if summary.imported == 0 && summary.total > 0 {
+                                        completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them (\(backupAlg), err: \(summary.firstError)).")))
+                                    } else {
+                                        completion(.success(summary.imported))
+                                    }
                                 }
                             }
                         }
@@ -509,6 +699,7 @@ final class E2EEManager {
     func prepareAndEncryptMessage(
         roomId: String,
         body: String,
+        allowDeviceRepair: Bool = true,
         completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
     ) {
         guard let session = activeSession else {
@@ -516,7 +707,8 @@ final class E2EEManager {
             return
         }
 
-        // Step 1: Ensure we have an outbound Megolm group session for this room.
+        // Step 1: Ensure we have an outbound Megolm group session for this room AND save its key locally
+        // so our own echoed messages always decrypt cleanly without "Unable to decrypt".
         lock.lock()
         let outboundHandle = getOrCreateOutboundSessionLocked(roomId: roomId)
         guard let validOutbound = outboundHandle,
@@ -530,6 +722,14 @@ final class E2EEManager {
         let megolmSessionKey = String(cString: sessKeyPtr)
         olm_bridge_free_string(sessIdPtr)
         olm_bridge_free_string(sessKeyPtr)
+        let selfCacheKey = "\(roomId)|\(megolmSessionId)"
+        if inboundSessions[selfCacheKey] == nil {
+            inboundSessions[selfCacheKey] = megolmSessionKey
+            defaults.set(inboundSessions, forKey: inboundSessionsKey)
+            defaults.synchronize()
+        }
+        let myIdentityCurve = identityCurve25519
+        let myIdentityTag = currentIdentityTagLocked(session)
         lock.unlock()
 
         // Step 2: Query joined room members & their devices (including Beeper bridge bots).
@@ -560,6 +760,43 @@ final class E2EEManager {
                 case .failure(let err):
                     completion(.failure(err))
                 case .success(let devices):
+                    // Verify our own device keys are actually published on the homeserver (avoids Beeper "device info not found").
+                    let myDevicePublished = devices.contains { dev in
+                        return dev.userId == session.userId &&
+                            dev.deviceId == session.deviceId &&
+                            dev.curve25519Key == myIdentityCurve
+                    }
+                    if allowDeviceRepair && !myDevicePublished {
+                        strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: true, forceDeviceKeys: true) { uploadRes in
+                            switch uploadRes {
+                            case .failure(let uploadErr):
+                                completion(.failure(.crypto(message: "Device keys upload failed: \(uploadErr.readableMessage)")))
+                            case .success:
+                                strongSelf.prepareAndEncryptMessage(
+                                    roomId: roomId,
+                                    body: body,
+                                    allowDeviceRepair: false,
+                                    completion: completion
+                                )
+                            }
+                        }
+                        return
+                    }
+                    if allowDeviceRepair,
+                       strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != myIdentityTag,
+                       let savedRecovery = SessionStore.shared.loadRecoveryKey(),
+                       !savedRecovery.isEmpty {
+                        strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
+                            strongSelf.prepareAndEncryptMessage(
+                                roomId: roomId,
+                                body: body,
+                                allowDeviceRepair: false,
+                                completion: completion
+                            )
+                        }
+                        return
+                    }
+
                     // Determine which recipient devices have not yet received this Megolm session key.
                     strongSelf.lock.lock()
                     let alreadyShared = strongSelf.sharedDevicesByRoom[roomId] ?? Set<String>()
