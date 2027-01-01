@@ -2626,12 +2626,12 @@ final class MatrixClient {
             autoreleasepool {
                 func hfJsonRequest(_ method: String, _ url: String, _ body: String?, _ timeout: Int32) -> (ok: Int32, status: Int32, body: String, err: String) {
                     var resp = CurlHttpResponse()
-                    let ok = method.withCString { mPtr in
-                        url.withCString { uPtr in
-                            cleanToken.withCString { tPtr in
+                    let ok: Int32 = method.withCString { mPtr -> Int32 in
+                        return url.withCString { uPtr -> Int32 in
+                            return cleanToken.withCString { tPtr -> Int32 in
                                 if let b = body {
-                                    return b.withCString { bPtr in
-                                        curl_http_request(mPtr, uPtr, tPtr, bPtr, timeout, &resp)
+                                    return b.withCString { bPtr -> Int32 in
+                                        return curl_http_request(mPtr, uPtr, tPtr, bPtr, timeout, &resp)
                                     }
                                 } else {
                                     return curl_http_request(mPtr, uPtr, tPtr, nil, timeout, &resp)
@@ -2660,12 +2660,13 @@ final class MatrixClient {
                 }
 
                 // 2. Create Docker Space (409 = already exists, reuse cleanly)
-                let createBody = SafeJSON.encode([
+                let createPayload: [String: Any] = [
                     "name": spaceName,
                     "type": "space",
                     "sdk": "docker",
                     "private": false
-                ])
+                ]
+                let createBody = SafeJSON.encode(createPayload)
                 let createRes = hfJsonRequest("POST", "https://huggingface.co/api/repos/create", createBody, 25)
                 if createRes.ok != 1 || (createRes.status != 200 && createRes.status != 201 && createRes.status != 409) {
                     let msg = createRes.err.isEmpty ? "HTTP \(createRes.status): \(createRes.body)" : createRes.err
@@ -2680,7 +2681,8 @@ final class MatrixClient {
                 if bridgeToken.count < 12 {
                     bridgeToken = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))
                 }
-                let secretBody = SafeJSON.encode(["key": "BRIDGE_TOKEN", "value": bridgeToken])
+                let secretPayload: [String: Any] = ["key": "BRIDGE_TOKEN", "value": bridgeToken]
+                let secretBody = SafeJSON.encode(secretPayload)
                 let secretUrl = "https://huggingface.co/api/spaces/\(username)/\(spaceName)/secrets"
                 let secRes = hfJsonRequest("POST", secretUrl, secretBody, 15)
                 if secRes.ok != 1 || secRes.status < 200 || secRes.status >= 300 {
@@ -2688,11 +2690,27 @@ final class MatrixClient {
                 }
 
                 // 4. Commit README.md + Dockerfile + server.mjs in one NDJSON batch
+                let headerObj: [String: Any] = [
+                    "key": "header",
+                    "value": ["summary": "Auto-deploy Messenger Cloud Browser", "description": ""]
+                ]
+                let readmeObj: [String: Any] = [
+                    "key": "file",
+                    "value": ["path": "README.md", "encoding": "base64", "content": MatrixClient.cloudReadmeB64]
+                ]
+                let dockerObj: [String: Any] = [
+                    "key": "file",
+                    "value": ["path": "Dockerfile", "encoding": "base64", "content": MatrixClient.cloudDockerfileB64]
+                ]
+                let serverObj: [String: Any] = [
+                    "key": "file",
+                    "value": ["path": "server.mjs", "encoding": "base64", "content": MatrixClient.cloudServerB64]
+                ]
                 let ndjsonLines: [String] = [
-                    SafeJSON.encode(["key": "header", "value": ["summary": "Auto-deploy Messenger Cloud Browser", "description": ""]]) ?? "",
-                    SafeJSON.encode(["key": "file", "value": ["path": "README.md", "encoding": "base64", "content": MatrixClient.cloudReadmeB64]]) ?? "",
-                    SafeJSON.encode(["key": "file", "value": ["path": "Dockerfile", "encoding": "base64", "content": MatrixClient.cloudDockerfileB64]]) ?? "",
-                    SafeJSON.encode(["key": "file", "value": ["path": "server.mjs", "encoding": "base64", "content": MatrixClient.cloudServerB64]]) ?? ""
+                    SafeJSON.encode(headerObj) ?? "",
+                    SafeJSON.encode(readmeObj) ?? "",
+                    SafeJSON.encode(dockerObj) ?? "",
+                    SafeJSON.encode(serverObj) ?? ""
                 ]
                 let ndjsonStr = ndjsonLines.joined(separator: "\n") + "\n"
                 guard let ndjsonData = ndjsonStr.data(using: .utf8) else {
@@ -2704,10 +2722,10 @@ final class MatrixClient {
 
                 let commitUrl = "https://huggingface.co/api/spaces/\(username)/\(spaceName)/commit/main"
                 var upResp = CurlHttpResponse()
-                let upOk: Int32 = commitUrl.withCString { uPtr in
-                    cleanToken.withCString { tPtr in
-                        "application/x-ndjson".withCString { ctPtr in
-                            ndjsonData.withUnsafeBytes { rawBuf -> Int32 in
+                let upOk: Int32 = commitUrl.withCString { uPtr -> Int32 in
+                    return cleanToken.withCString { tPtr -> Int32 in
+                        return "application/x-ndjson".withCString { ctPtr -> Int32 in
+                            return ndjsonData.withUnsafeBytes { rawBuf -> Int32 in
                                 guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
                                     return 0
                                 }
