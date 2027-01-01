@@ -191,6 +191,8 @@ function startChromium(initialUrl) {
     '--use-fake-ui-for-media-stream',
     '--autoplay-policy=no-user-gesture-required',
     `--remote-debugging-port=${CDP_PORT}`,
+    '--kiosk',
+    '--force-device-scale-factor=1',
     `--window-size=${SCREEN_W},${SCREEN_H}`,
     '--window-position=0,0',
     '--user-data-dir=/home/appuser/chrome-profile',
@@ -862,28 +864,74 @@ const server = http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/input' && req.method === 'POST') {
     try {
+      ensureBridgeStarted('https://www.messenger.com');
       const body = await readJsonBody(req);
       if (body.action === 'click') {
         const x = Math.max(0, Math.min(SCREEN_W - 1, Math.round(Number(body.x) || 0)));
         const y = Math.max(0, Math.min(SCREEN_H - 1, Math.round(Number(body.y) || 0)));
-        await runCmd('xdotool', ['mousemove', '--sync', String(x), String(y), 'click', '1']);
+        console.log('[input] click', x, y);
+        const tabs = await listCdpTabs();
+        const tab = pickBestTab(tabs, true);
+        if (tab) {
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' });
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+          await sleep(40);
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+        } else {
+          await runCmd('xdotool', ['mousemove', '--sync', String(x), String(y), 'click', '1']);
+        }
+        lastJpegAt = 0;
       } else if (body.action === 'type') {
         const text = String(body.text || '');
+        console.log('[input] type len=' + text.length + ' submit=' + !!body.submit);
         if (text) {
           await runCmd('xdotool', ['type', '--delay', '12', text]);
         }
         if (body.submit) {
           await runCmd('xdotool', ['key', 'Return']);
         }
+        lastJpegAt = 0;
       } else if (body.action === 'key') {
         const key = String(body.key || 'Return').replace(/[^a-zA-Z0-9_+]/g, '');
+        console.log('[input] key', key);
         if (key) await runCmd('xdotool', ['key', key]);
+        lastJpegAt = 0;
       } else if (body.action === 'scroll') {
         const dy = Number(body.dy) || 0;
+        const deltaPx = dy < 0 ? -320 : 320;
         const btn = dy < 0 ? '4' : '5';
-        await runCmd('xdotool', ['click', '--repeat', '3', btn]);
+        const cx = Math.round(SCREEN_W / 2);
+        const cy = Math.round(SCREEN_H / 2);
+        console.log('[input] scroll', deltaPx);
+        const tabs = await listCdpTabs();
+        const tab = pickBestTab(tabs, true);
+        if (tab) {
+          await cdpSendToTab(tab, 'Input.dispatchMouseEvent', {
+            type: 'mouseWheel',
+            x: cx,
+            y: cy,
+            deltaX: 0,
+            deltaY: deltaPx,
+          });
+          await cdpEvalOnTab(tab, `(() => {
+            window.scrollBy(0, ${deltaPx});
+            const se = document.scrollingElement || document.documentElement || document.body;
+            if (se) se.scrollTop += ${deltaPx};
+            const els = Array.from(document.querySelectorAll('div, main, section, [role="dialog"]'));
+            for (const el of els) {
+              const st = getComputedStyle(el);
+              if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 20) {
+                el.scrollTop += ${deltaPx};
+              }
+            }
+            return true;
+          })()`);
+        }
+        await runCmd('xdotool', ['mousemove', '--sync', String(cx), String(cy), 'click', '--repeat', '6', btn]);
+        lastJpegAt = 0;
       } else if (body.action === 'open' && body.url) {
         await navigateChromium(String(body.url));
+        lastJpegAt = 0;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
