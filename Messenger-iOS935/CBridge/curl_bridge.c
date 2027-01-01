@@ -401,6 +401,8 @@ static char g_cloud_status_text[256] = "";
 static char g_cloud_url[512] = "";
 static char g_cloud_token[256] = "";
 static pthread_t g_cloud_thread;
+static int g_cloud_sock = -1;
+static uint32_t g_cloud_gen = 0;
 static int16_t g_cloud_tx_ring[CLOUD_TX_RING_CAP];
 static uint32_t g_cloud_tx_head = 0;
 static uint32_t g_cloud_tx_tail = 0;
@@ -2058,9 +2060,13 @@ static void send_ws_masked_frame(int sock, SSL *ssl, uint8_t opcode, const uint8
 }
 
 static void *cloud_audio_worker(void *arg) {
-    (void)arg;
+    uint32_t my_gen = (uint32_t)(uintptr_t)arg;
     char url_copy[512], token_copy[256];
     pthread_mutex_lock(&g_cloud_lock);
+    if (my_gen != g_cloud_gen || !g_cloud_active) {
+        pthread_mutex_unlock(&g_cloud_lock);
+        return NULL;
+    }
     safe_copy(url_copy, sizeof(url_copy), g_cloud_url);
     safe_copy(token_copy, sizeof(token_copy), g_cloud_token);
     pthread_mutex_unlock(&g_cloud_lock);
@@ -2069,8 +2075,10 @@ static void *cloud_audio_worker(void *arg) {
     char host[256], base_path[256];
     if (!parse_ws_url(url_copy, &use_tls, host, sizeof(host), &port, base_path, sizeof(base_path))) {
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Invalid Cloud URL");
+        if (my_gen == g_cloud_gen) {
+            g_cloud_state = 3;
+            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Invalid Cloud URL");
+        }
         pthread_mutex_unlock(&g_cloud_lock);
         return NULL;
     }
@@ -2083,37 +2091,111 @@ static void *cloud_audio_worker(void *arg) {
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "DNS failed for %s", host);
+        if (my_gen == g_cloud_gen) {
+            g_cloud_state = 3;
+            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "DNS failed for %s", host);
+        }
         pthread_mutex_unlock(&g_cloud_lock);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_cloud_lock);
+    int still_valid = (my_gen == g_cloud_gen && g_cloud_active);
+    pthread_mutex_unlock(&g_cloud_lock);
+    if (!still_valid) {
+        freeaddrinfo(res);
         return NULL;
     }
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0 || connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
+    if (sock < 0) {
         freeaddrinfo(res);
-        if (sock >= 0) close(sock);
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Connect failed (%s:%d)", host, port);
+        if (my_gen == g_cloud_gen) {
+            g_cloud_state = 3;
+            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Socket error");
+        }
         pthread_mutex_unlock(&g_cloud_lock);
         return NULL;
     }
-    freeaddrinfo(res);
 
+    /* Non-blocking connect with 5s bounded wait so stop() aborts instantly */
+    int orig_flags = fcntl(sock, F_GETFL, 0);
+    if (orig_flags >= 0) fcntl(sock, F_SETFL, orig_flags | O_NONBLOCK);
+    int conn_rc = connect(sock, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    int conn_ok = (conn_rc == 0);
+    if (!conn_ok && errno == EINPROGRESS) {
+        for (int tries = 0; tries < 25; tries++) {
+            pthread_mutex_lock(&g_cloud_lock);
+            still_valid = (my_gen == g_cloud_gen && g_cloud_active);
+            pthread_mutex_unlock(&g_cloud_lock);
+            if (!still_valid) break;
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sock, &wfds);
+            struct timeval ctv;
+            ctv.tv_sec = 0;
+            ctv.tv_usec = 200000;
+            int sel = select(sock + 1, NULL, &wfds, NULL, &ctv);
+            if (sel > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    conn_ok = 1;
+                }
+                break;
+            } else if (sel < 0 && errno != EINTR) {
+                break;
+            }
+        }
+    }
+    if (!conn_ok) {
+        close(sock);
+        pthread_mutex_lock(&g_cloud_lock);
+        if (my_gen == g_cloud_gen && g_cloud_active) {
+            g_cloud_state = 3;
+            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Connect timeout (%s:%d)", host, port);
+        }
+        pthread_mutex_unlock(&g_cloud_lock);
+        return NULL;
+    }
+
+    if (orig_flags >= 0) fcntl(sock, F_SETFL, orig_flags & ~O_NONBLOCK);
+    struct timeval io_tv;
+    io_tv.tv_sec = 5;
+    io_tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &io_tv, sizeof(io_tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &io_tv, sizeof(io_tv));
     int nodelay = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+
+    pthread_mutex_lock(&g_cloud_lock);
+    if (my_gen != g_cloud_gen || !g_cloud_active) {
+        pthread_mutex_unlock(&g_cloud_lock);
+        close(sock);
+        return NULL;
+    }
+    g_cloud_sock = sock;
+    pthread_mutex_unlock(&g_cloud_lock);
 
     SSL_CTX *ctx = NULL;
     SSL *ssl = NULL;
     if (use_tls) {
         ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) {
-            close(sock);
             pthread_mutex_lock(&g_cloud_lock);
-            g_cloud_state = 3;
-            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "TLS init failed");
+            if (my_gen == g_cloud_gen) {
+                g_cloud_sock = -1;
+                g_cloud_state = 3;
+                snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "TLS init failed");
+            }
             pthread_mutex_unlock(&g_cloud_lock);
+            close(sock);
             return NULL;
         }
         ssl = SSL_new(ctx);
@@ -2122,11 +2204,16 @@ static void *cloud_audio_worker(void *arg) {
         if (SSL_connect(ssl) != 1) {
             SSL_free(ssl);
             SSL_CTX_free(ctx);
-            close(sock);
             pthread_mutex_lock(&g_cloud_lock);
-            g_cloud_state = 3;
-            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "TLS handshake failed");
+            if (my_gen == g_cloud_gen) {
+                g_cloud_sock = -1;
+                if (g_cloud_active) {
+                    g_cloud_state = 3;
+                    snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "TLS handshake failed");
+                }
+            }
             pthread_mutex_unlock(&g_cloud_lock);
+            close(sock);
             return NULL;
         }
     }
@@ -2163,11 +2250,16 @@ static void *cloud_audio_worker(void *arg) {
 
     if (io_write_all(sock, ssl, (const uint8_t *)req, strlen(req)) != 0) {
         if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
-        close(sock);
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "WS upgrade send failed");
+        if (my_gen == g_cloud_gen) {
+            g_cloud_sock = -1;
+            if (g_cloud_active) {
+                g_cloud_state = 3;
+                snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "WS upgrade send failed");
+            }
+        }
         pthread_mutex_unlock(&g_cloud_lock);
+        close(sock);
         return NULL;
     }
 
@@ -2175,6 +2267,10 @@ static void *cloud_audio_worker(void *arg) {
     size_t hdr_len = 0;
     int got_101 = 0;
     while (hdr_len < sizeof(hdr_buf) - 1) {
+        pthread_mutex_lock(&g_cloud_lock);
+        int active_hdr = (my_gen == g_cloud_gen && g_cloud_active);
+        pthread_mutex_unlock(&g_cloud_lock);
+        if (!active_hdr) break;
         int r = ssl
             ? SSL_read(ssl, hdr_buf + hdr_len, (int)(sizeof(hdr_buf) - 1 - hdr_len))
             : (int)recv(sock, hdr_buf + hdr_len, sizeof(hdr_buf) - 1 - hdr_len, 0);
@@ -2189,11 +2285,16 @@ static void *cloud_audio_worker(void *arg) {
 
     if (!got_101) {
         if (ssl) { SSL_free(ssl); SSL_CTX_free(ctx); }
-        close(sock);
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Audio stream rejected");
+        if (my_gen == g_cloud_gen) {
+            g_cloud_sock = -1;
+            if (g_cloud_active) {
+                g_cloud_state = 3;
+                snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Server not ready / WS rejected");
+            }
+        }
         pthread_mutex_unlock(&g_cloud_lock);
+        close(sock);
         return NULL;
     }
 
@@ -2234,7 +2335,7 @@ static void *cloud_audio_worker(void *arg) {
     while (1) {
         int active = 0;
         pthread_mutex_lock(&g_cloud_lock);
-        active = g_cloud_active;
+        active = (my_gen == g_cloud_gen && g_cloud_active);
         pthread_mutex_unlock(&g_cloud_lock);
         if (!active) break;
 
@@ -2338,7 +2439,12 @@ static void *cloud_audio_worker(void *arg) {
     }
 
 ws_done:
-    stop_audio_unit_only();
+    pthread_mutex_lock(&g_cloud_lock);
+    int is_curr = (my_gen == g_cloud_gen);
+    if (is_curr) g_cloud_sock = -1;
+    pthread_mutex_unlock(&g_cloud_lock);
+
+    if (is_curr) stop_audio_unit_only();
     if (ssl) {
         SSL_shutdown(ssl);
         SSL_free(ssl);
@@ -2347,7 +2453,7 @@ ws_done:
     close(sock);
 
     pthread_mutex_lock(&g_cloud_lock);
-    if (g_cloud_active) {
+    if (my_gen == g_cloud_gen && g_cloud_active) {
         g_cloud_state = 0;
         snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Audio Disconnected");
     }
@@ -2361,6 +2467,8 @@ int32_t cloud_audio_start(const char *base_url, const char *token) {
     if (!base_url || base_url[0] == '\0') return 0;
 
     pthread_mutex_lock(&g_cloud_lock);
+    g_cloud_gen++;
+    uint32_t gen = g_cloud_gen;
     g_cloud_active = 1;
     g_cloud_state = 1;
     g_cloud_muted = 0;
@@ -2371,33 +2479,34 @@ int32_t cloud_audio_start(const char *base_url, const char *token) {
     snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Connecting Audio...");
     pthread_mutex_unlock(&g_cloud_lock);
 
-    if (pthread_create(&g_cloud_thread, NULL, cloud_audio_worker, NULL) != 0) {
+    if (pthread_create(&g_cloud_thread, NULL, cloud_audio_worker, (void *)(uintptr_t)gen) != 0) {
         pthread_mutex_lock(&g_cloud_lock);
-        g_cloud_active = 0;
-        g_cloud_state = 3;
-        snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Thread Error");
+        if (g_cloud_gen == gen) {
+            g_cloud_active = 0;
+            g_cloud_state = 3;
+            snprintf(g_cloud_status_text, sizeof(g_cloud_status_text), "Thread Error");
+        }
         pthread_mutex_unlock(&g_cloud_lock);
         return 0;
     }
+    pthread_detach(g_cloud_thread);
     return 1;
 }
 
 void cloud_audio_stop(void) {
-    int was_active = 0;
-    pthread_t th;
+    int sock_to_abort = -1;
     pthread_mutex_lock(&g_cloud_lock);
-    was_active = g_cloud_active;
+    g_cloud_gen++;
     g_cloud_active = 0;
-    th = g_cloud_thread;
-    pthread_mutex_unlock(&g_cloud_lock);
-
-    if (was_active) {
-        pthread_join(th, NULL);
-    }
-    pthread_mutex_lock(&g_cloud_lock);
     g_cloud_state = 0;
     g_cloud_status_text[0] = '\0';
+    sock_to_abort = g_cloud_sock;
+    g_cloud_sock = -1;
     pthread_mutex_unlock(&g_cloud_lock);
+
+    if (sock_to_abort >= 0) {
+        shutdown(sock_to_abort, SHUT_RDWR);
+    }
 }
 
 void cloud_audio_set_muted(int32_t muted) {

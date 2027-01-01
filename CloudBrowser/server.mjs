@@ -21,6 +21,8 @@ let lastJpegAt = 0;
 let captureInFlight = false;
 let autoDialGen = 0;
 let autoDialState = 'idle'; // idle | dialing | clicked | needs_login | timeout
+let bridgeReady = false;
+let bridgeError = '';
 const audioClients = new Set();
 
 function runCmd(bin, args, envExtra = {}) {
@@ -81,6 +83,7 @@ async function setupVirtualDisplayAndAudio() {
 
   startParecLoop();
   startChromium('https://www.messenger.com');
+  bridgeReady = true;
 }
 
 function startParecLoop() {
@@ -706,7 +709,7 @@ const server = http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, audioClients: audioClients.size, width: SCREEN_W, height: SCREEN_H }));
+    res.end(JSON.stringify({ ok: true, ready: bridgeReady, error: bridgeError || undefined, audioClients: audioClients.size, width: SCREEN_W, height: SCREEN_H }));
     return;
   }
 
@@ -862,8 +865,10 @@ server.on('upgrade', (req, socket) => {
   attachWsAudioSocket(socket);
 });
 
-setupVirtualDisplayAndAudio().then(() => {
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`CloudBrowser Call Bridge listening on :${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`CloudBrowser Call Bridge listening on :${PORT}`);
+  setupVirtualDisplayAndAudio().catch((err) => {
+    bridgeError = String(err && err.message ? err.message : err);
+    console.error('setupVirtualDisplayAndAudio error:', err);
   });
 });

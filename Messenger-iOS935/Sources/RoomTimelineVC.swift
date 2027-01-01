@@ -3022,6 +3022,7 @@ final class CloudBrowserVC: UIViewController {
     private var cloudStatusTimer: Timer?
     private var isFetchingFrame = false
     private var isFetchingStatus = false
+    private var failedStatusCount = 0
     private var isMuted = false
     private var isSpeakerOn = true
     private var isScreenMode = false
@@ -3452,7 +3453,19 @@ final class CloudBrowserVC: UIViewController {
             }
             strongSelf.isFetchingStatus = false
             if ok {
+                strongSelf.failedStatusCount = 0
                 strongSelf.updateStatusUI(status: status, callerName: callerName, autoDialState: autoDialState)
+            } else {
+                strongSelf.failedStatusCount += 1
+                if strongSelf.failedStatusCount >= 3 {
+                    let isRTL = SessionStore.shared.isRTLPreferred()
+                    strongSelf.loadingLabel.isHidden = false
+                    strongSelf.loadingLabel.text = isRTL
+                        ? "السيرفر السحابي لا يستجيب بعد.\nافتح dashboard.render.com للتأكد أن الخدمة Live."
+                        : "Cloud server not responding yet.\nCheck dashboard.render.com to confirm it is Live."
+                    strongSelf.callStateLabel.textColor = Theme.warning
+                    strongSelf.callStateLabel.text = isRTL ? "السيرفر غير جاهز أو قيد الإقلاع..." : "Server offline or waking up..."
+                }
             }
         }
     }
@@ -3721,11 +3734,13 @@ final class CloudBrowserVC: UIViewController {
     }
 
     @objc private func handleCloseTapped() {
-        if !baseURL.isEmpty {
-            MatrixClient.shared.sendCloudBrowserHangup(baseURL: baseURL, token: token)
-        }
+        let urlCopy = baseURL
+        let tokCopy = token
         teardownCloudSession()
         dismiss(animated: true, completion: nil)
+        if !urlCopy.isEmpty && failedStatusCount < 3 {
+            MatrixClient.shared.sendCloudBrowserHangup(baseURL: urlCopy, token: tokCopy)
+        }
     }
 }
 

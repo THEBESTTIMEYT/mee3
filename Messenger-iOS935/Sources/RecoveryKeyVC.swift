@@ -778,8 +778,8 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
             tf.isSecureTextEntry = true
         }
         prompt.addTextField { tf in
-            tf.placeholder = "https://github.com/user/repo"
-            tf.text = "https://github.com/mee3/mee3"
+            tf.placeholder = "https://github.com/THEBESTTIMEYT/mee3"
+            tf.text = "https://github.com/THEBESTTIMEYT/mee3"
             tf.keyboardType = .URL
             tf.autocapitalizationType = .none
             tf.autocorrectionType = .no
@@ -848,6 +848,11 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
             vc.modalPresentationStyle = .fullScreen
             self?.present(vc, animated: true, completion: nil)
         })
+        waitAlert.addAction(UIAlertAction(title: isRTL ? "فتح لوحة Render 🌐" : "Open Render Dashboard 🌐", style: .default) { _ in
+            if let url = URL(string: "https://dashboard.render.com") {
+                _ = UIApplication.shared.openURL(url)
+            }
+        })
         waitAlert.addAction(UIAlertAction(title: isRTL ? "إخفاء والمتابعة بالخلفية" : "Hide", style: .cancel) { [weak self] _ in
             self?.autoDeployCancelled = true
         })
@@ -864,7 +869,7 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
             guard let strongSelf = self, !strongSelf.autoDeployCancelled else {
                 return
             }
-            MatrixClient.shared.checkCloudBrowserHealth(baseURL: spaceUrl, token: bridgeToken) { [weak strongSelf] ok, _ in
+            MatrixClient.shared.checkCloudBrowserHealth(baseURL: spaceUrl, token: bridgeToken) { [weak strongSelf] ok, info in
                 guard let innerSelf = strongSelf, !innerSelf.autoDeployCancelled else {
                     return
                 }
@@ -881,10 +886,17 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                         vc.modalPresentationStyle = .fullScreen
                         innerSelf.present(vc, animated: true, completion: nil)
                     }
-                } else {
+                } else if attempt >= 45 {
+                    innerSelf.autoDeployCancelled = true
+                    innerSelf.autoDeployWaitAlert?.title = isRTL ? "تأخر تشغيل السيرفر" : "Server Still Not Ready"
                     innerSelf.autoDeployWaitAlert?.message = isRTL
-                        ? "تم حفظ الرابط:\n\(spaceUrl)\n\nجاري بناء وتجهيز المتصفح السحابي... (فحص #\(attempt + 1))"
-                        : "Saved URL:\n\(spaceUrl)\n\nBuilding cloud container... (check #\(attempt + 1))"
+                        ? "انتهت مهلة الفحص (45/45).\nآخر حالة: \(info)\n\nافتح dashboard.render.com لمعرفة سبب التوقف أو إذا ما زال قيد البناء."
+                        : "Timed out after 45 checks.\nLast status: \(info)\n\nOpen dashboard.render.com to inspect build logs."
+                } else {
+                    let detail = info.isEmpty ? "" : "\n(\(info))"
+                    innerSelf.autoDeployWaitAlert?.message = isRTL
+                        ? "تم حفظ الرابط:\n\(spaceUrl)\n\nجاري بناء وتجهيز المتصفح السحابي... (فحص \(attempt)/45)\(detail)"
+                        : "Saved URL:\n\(spaceUrl)\n\nBuilding cloud container... (check \(attempt)/45)\(detail)"
                     innerSelf.pollCloudSpaceReady(spaceUrl: spaceUrl, bridgeToken: bridgeToken, isRTL: isRTL, attempt: attempt + 1)
                 }
             }
