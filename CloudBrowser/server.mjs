@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
 
-const PORT = parseInt(process.env.PORT || '10000', 10);
+const parsedPort = parseInt(process.env.PORT || '10000', 10);
+const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 10000;
 const BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
 const SCREEN_W = 800;
 const SCREEN_H = 540;
@@ -23,7 +24,16 @@ let autoDialGen = 0;
 let autoDialState = 'idle'; // idle | dialing | clicked | needs_login | timeout
 let bridgeReady = false;
 let bridgeError = '';
+let bridgeStartPromise = null;
+let browserRestartCount = 0;
 const audioClients = new Set();
+
+process.on('uncaughtException', (err) => {
+  console.error('uncaughtException:', err && err.stack ? err.stack : err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('unhandledRejection:', reason);
+});
 
 function runCmd(bin, args, envExtra = {}) {
   return new Promise((resolve) => {
@@ -37,7 +47,18 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function setupVirtualDisplayAndAudio() {
+function ensureBridgeStarted(initialUrl = 'https://www.messenger.com') {
+  if (!bridgeStartPromise) {
+    bridgeStartPromise = setupVirtualDisplayAndAudio(initialUrl).catch((err) => {
+      bridgeError = String(err && err.message ? err.message : err);
+      console.error('setupVirtualDisplayAndAudio error:', err);
+      bridgeStartPromise = null;
+    });
+  }
+  return bridgeStartPromise;
+}
+
+async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.com') {
   fs.mkdirSync('/tmp/pulse', { recursive: true });
   fs.mkdirSync('/home/appuser/.config/pulse', { recursive: true });
   fs.mkdirSync('/home/appuser/chrome-profile', { recursive: true });
@@ -103,7 +124,7 @@ async function setupVirtualDisplayAndAudio() {
   }
 
   startParecLoop();
-  startChromium('https://www.messenger.com');
+  startChromium(initialUrl);
   bridgeReady = true;
 }
 
@@ -137,8 +158,9 @@ function startParecLoop() {
       broadcastAudioFrame(frame);
     }
   });
+  parecProc.on('error', (e) => console.error('parec error:', e));
   parecProc.on('exit', () => {
-    setTimeout(startParecLoop, 1500);
+    setTimeout(startParecLoop, 2500);
   });
 }
 
@@ -149,6 +171,8 @@ function startChromium(initialUrl) {
     '--disable-dev-shm-usage',
     '--disable-gpu',
     '--disable-software-rasterizer',
+    '--disable-gpu-compositing',
+    '--disable-accelerated-2d-canvas',
     '--renderer-process-limit=1',
     '--disable-site-isolation-trials',
     '--disable-extensions',
@@ -158,7 +182,7 @@ function startChromium(initialUrl) {
     '--disable-component-update',
     '--disable-default-apps',
     '--disable-features=TranslateUI,MediaRouter,OptimizationHints',
-    '--js-flags=--max-old-space-size=224',
+    '--js-flags=--max-old-space-size=160',
     '--disk-cache-size=16777216',
     '--media-cache-size=8388608',
     '--no-first-run',
@@ -184,8 +208,12 @@ function startChromium(initialUrl) {
     },
     stdio: 'ignore',
   });
-  chromeProc.on('exit', () => {
-    setTimeout(() => startChromium('https://www.messenger.com'), 2000);
+  chromeProc.on('error', (e) => console.error('chromium error:', e));
+  chromeProc.on('exit', (code, signal) => {
+    console.log(`chromium exited (code=${code}, signal=${signal})`);
+    browserRestartCount++;
+    const delay = Math.min(15000, 3000 + browserRestartCount * 2000);
+    setTimeout(() => startChromium('https://www.messenger.com'), delay);
   });
 }
 
@@ -730,7 +758,15 @@ const server = http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, ready: bridgeReady, error: bridgeError || undefined, audioClients: audioClients.size, width: SCREEN_W, height: SCREEN_H }));
+    res.end(JSON.stringify({
+      ok: true,
+      ready: bridgeReady,
+      starting: !!bridgeStartPromise && !bridgeReady,
+      error: bridgeError || undefined,
+      audioClients: audioClients.size,
+      width: SCREEN_W,
+      height: SCREEN_H,
+    }));
     return;
   }
 
@@ -740,7 +776,19 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (reqUrl.pathname === '/start') {
+    ensureBridgeStarted('https://www.messenger.com');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, ready: bridgeReady, starting: !bridgeReady }));
+    return;
+  }
+
   if (reqUrl.pathname === '/status') {
+    if (!bridgeStartPromise) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, status: 'starting', callerName: '', hasCallButtons: false, url: '', audioClients: audioClients.size }));
+      return;
+    }
     const st = await inspectPageState();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(st));
@@ -748,6 +796,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (reqUrl.pathname === '/screen.jpg') {
+    ensureBridgeStarted('https://www.messenger.com');
     const img = await captureScreenJpeg();
     if (!img) {
       res.writeHead(503, { 'Content-Type': 'text/plain' });
@@ -770,7 +819,11 @@ const server = http.createServer(async (req, res) => {
     const targetUrl = uid ? `https://www.messenger.com/t/${uid}` : 'https://www.messenger.com/';
     autoDialGen++;
     const gen = autoDialGen;
-    await navigateChromium(targetUrl);
+    if (!bridgeStartPromise) {
+      ensureBridgeStarted(targetUrl);
+    } else {
+      await navigateChromium(targetUrl);
+    }
     if (uid && autoDial) {
       autoDialThread(uid, mode, gen).catch(() => {});
     } else {
@@ -883,13 +936,14 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
   socket.setNoDelay(true);
+  ensureBridgeStarted('https://www.messenger.com');
   attachWsAudioSocket(socket);
 });
 
+server.on('error', (err) => {
+  console.error('HTTP server error:', err);
+});
+
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`CloudBrowser Call Bridge listening on :${PORT}`);
-  setupVirtualDisplayAndAudio().catch((err) => {
-    bridgeError = String(err && err.message ? err.message : err);
-    console.error('setupVirtualDisplayAndAudio error:', err);
-  });
+  console.log(`CloudBrowser Call Bridge listening on 0.0.0.0:${PORT} (lazy Chromium mode)`);
 });
