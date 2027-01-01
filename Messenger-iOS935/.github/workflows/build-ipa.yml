@@ -149,8 +149,11 @@ jobs:
             -framework Security \
             -framework AVFoundation \
             -framework AVKit \
+            -framework AudioToolbox \
+            -framework CoreAudio \
             -framework CoreMedia \
             -framework MobileCoreServices \
+            -framework ImageIO \
             -lc++ \
             -lz \
             ${EXTRA_LINK_FLAGS} \

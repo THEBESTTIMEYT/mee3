@@ -53,6 +53,8 @@ struct MatrixMessage {
     var mediaFileInfo: [String: Any]?
     var mediaDurationMs: Int
     var mediaFileName: String?
+    var mediaThumbnailUrl: String?
+    var mediaThumbnailFileInfo: [String: Any]?
 }
 
 enum MessageSendState: Int {

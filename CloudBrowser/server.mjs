@@ -1,0 +1,871 @@
+import http from 'node:http';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
+
+const PORT = parseInt(process.env.PORT || '7860', 10);
+const BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
+const SCREEN_W = 1024;
+const SCREEN_H = 700;
+const FIFO_PATH = '/tmp/virtmic.fifo';
+const CDP_PORT = 9222;
+
+let chromeProc = null;
+let parecProc = null;
+let micFd = null;
+let silenceTimer = null;
+let lastMicWriteAt = 0;
+let lastJpeg = null;
+let lastJpegAt = 0;
+let captureInFlight = false;
+let autoDialGen = 0;
+let autoDialState = 'idle'; // idle | dialing | clicked | needs_login | timeout
+const audioClients = new Set();
+
+function runCmd(bin, args, envExtra = {}) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { env: { ...process.env, DISPLAY: ':99', ...envExtra }, timeout: 10000 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function setupVirtualDisplayAndAudio() {
+  fs.mkdirSync('/tmp/pulse', { recursive: true });
+  fs.mkdirSync('/home/appuser/chrome-profile', { recursive: true });
+
+  const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x24`, '-ac', '+extension', 'GLX'], {
+    stdio: 'ignore',
+    detached: false,
+  });
+  xvfb.on('error', (e) => console.error('Xvfb error:', e));
+  await sleep(1000);
+
+  spawn('openbox', [], {
+    env: { ...process.env, DISPLAY: ':99' },
+    stdio: 'ignore',
+  });
+
+  try { fs.unlinkSync(FIFO_PATH); } catch {}
+  await runCmd('mkfifo', [FIFO_PATH]);
+
+  const pa = spawn('pulseaudio', [
+    '--daemonize=no',
+    '--exit-idle-time=-1',
+    '--disallow-exit',
+    '-n',
+    '--load=module-native-protocol-unix',
+    '--load=module-null-sink sink_name=messenger_spk sink_properties=device.description=MessengerSpeaker',
+    `--load=module-pipe-source source_name=messenger_mic file=${FIFO_PATH} format=s16le rate=8000 channels=1`,
+  ], {
+    env: { ...process.env, PULSE_RUNTIME_PATH: '/tmp/pulse', XDG_RUNTIME_DIR: '/tmp/pulse' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  pa.stderr.on('data', (d) => {
+    const s = d.toString().trim();
+    if (s) console.log('[pulse]', s);
+  });
+
+  await sleep(1500);
+  await runCmd('pactl', ['set-default-sink', 'messenger_spk']);
+  await runCmd('pactl', ['set-default-source', 'messenger_mic']);
+
+  micFd = fs.openSync(FIFO_PATH, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  const zeroFrame = Buffer.alloc(320, 0);
+  silenceTimer = setInterval(() => {
+    if (!micFd) return;
+    if (Date.now() - lastMicWriteAt > 80) {
+      try { fs.writeSync(micFd, zeroFrame); } catch {}
+    }
+  }, 20);
+
+  startParecLoop();
+  startChromium('https://www.messenger.com');
+}
+
+function startParecLoop() {
+  if (parecProc) {
+    try { parecProc.kill(); } catch {}
+  }
+  parecProc = spawn('parec', [
+    '--raw',
+    '--format=s16le',
+    '--rate=8000',
+    '--channels=1',
+    '-d',
+    'messenger_spk.monitor',
+    '--latency-msec=40',
+  ], {
+    env: { ...process.env, PULSE_RUNTIME_PATH: '/tmp/pulse', XDG_RUNTIME_DIR: '/tmp/pulse' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let rxBuf = Buffer.alloc(0);
+  parecProc.stdout.on('data', (chunk) => {
+    if (audioClients.size === 0) {
+      rxBuf = Buffer.alloc(0);
+      return;
+    }
+    rxBuf = Buffer.concat([rxBuf, chunk]);
+    while (rxBuf.length >= 320) {
+      const frame = rxBuf.subarray(0, 320);
+      rxBuf = rxBuf.subarray(320);
+      broadcastAudioFrame(frame);
+    }
+  });
+  parecProc.on('exit', () => {
+    setTimeout(startParecLoop, 1500);
+  });
+}
+
+function startChromium(initialUrl) {
+  const args = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-infobars',
+    '--use-fake-ui-for-media-stream',
+    '--autoplay-policy=no-user-gesture-required',
+    `--remote-debugging-port=${CDP_PORT}`,
+    `--window-size=${SCREEN_W},${SCREEN_H}`,
+    '--window-position=0,0',
+    '--user-data-dir=/home/appuser/chrome-profile',
+    '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    initialUrl,
+  ];
+  chromeProc = spawn('chromium', args, {
+    env: {
+      ...process.env,
+      DISPLAY: ':99',
+      PULSE_RUNTIME_PATH: '/tmp/pulse',
+      XDG_RUNTIME_DIR: '/tmp/pulse',
+      PULSE_SINK: 'messenger_spk',
+      PULSE_SOURCE: 'messenger_mic',
+    },
+    stdio: 'ignore',
+  });
+  chromeProc.on('exit', () => {
+    setTimeout(() => startChromium('https://www.messenger.com'), 2000);
+  });
+}
+
+/* ---- Lightweight Chrome DevTools Protocol (CDP) Client over Local TCP ---- */
+function makeWsClientTextFrame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const mask = crypto.randomBytes(4);
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2 + 4);
+    header[0] = 0x81;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4 + 4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  } else {
+    header = Buffer.allocUnsafe(10 + 4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+    mask.copy(header, 10);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = payload[i] ^ mask[i & 3];
+  }
+  return Buffer.concat([header, masked]);
+}
+
+async function listCdpTabs() {
+  try {
+    const res = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`);
+    const tabs = await res.json();
+    return Array.isArray(tabs) ? tabs.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl) : [];
+  } catch {
+    return [];
+  }
+}
+
+function pickBestTab(tabs, preferCallTab = true) {
+  if (!tabs.length) return null;
+  if (preferCallTab) {
+    const callTab = tabs.find((t) => (t.url || '').includes('groupcall') || (t.url || '').includes('call'));
+    if (callTab) return callTab;
+  }
+  const msgrTab = tabs.find((t) => (t.url || '').includes('messenger.com') || (t.url || '').includes('facebook.com'));
+  return msgrTab || tabs[0];
+}
+
+function cdpSendToTab(tab, method, params = {}) {
+  return new Promise((resolve) => {
+    if (!tab || !tab.id) {
+      resolve(null);
+      return;
+    }
+    const sock = net.connect(CDP_PORT, '127.0.0.1');
+    let settled = false;
+    let upgraded = false;
+    let rawBuf = Buffer.alloc(0);
+    let fragChunks = [];
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => finish(null), 5000);
+
+    sock.on('error', () => finish(null));
+    sock.on('connect', () => {
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      sock.write(
+        `GET /devtools/page/${tab.id} HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${CDP_PORT}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${wsKey}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`
+      );
+    });
+
+    sock.on('data', (chunk) => {
+      rawBuf = Buffer.concat([rawBuf, chunk]);
+      if (!upgraded) {
+        const hdrEnd = rawBuf.indexOf('\r\n\r\n');
+        if (hdrEnd < 0) return;
+        const hdrStr = rawBuf.subarray(0, hdrEnd).toString('utf8');
+        if (!hdrStr.includes('101')) {
+          finish(null);
+          return;
+        }
+        upgraded = true;
+        rawBuf = rawBuf.subarray(hdrEnd + 4);
+        sock.write(makeWsClientTextFrame(JSON.stringify({ id: 1, method, params })));
+      }
+
+      while (rawBuf.length >= 2) {
+        const b0 = rawBuf[0];
+        const b1 = rawBuf[1];
+        const fin = (b0 & 0x80) !== 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let plen = b1 & 0x7f;
+        let offset = 2;
+
+        if (plen === 126) {
+          if (rawBuf.length < 4) return;
+          plen = rawBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (plen === 127) {
+          if (rawBuf.length < 10) return;
+          plen = Number(rawBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+
+        const maskLen = masked ? 4 : 0;
+        if (rawBuf.length < offset + maskLen + plen) return;
+        const payload = rawBuf.subarray(offset + maskLen, offset + maskLen + plen);
+        rawBuf = rawBuf.subarray(offset + maskLen + plen);
+
+        if (opcode === 0x08) {
+          finish(null);
+          return;
+        }
+        if (opcode === 0x01 || opcode === 0x00) {
+          fragChunks.push(payload);
+          if (fin) {
+            const fullText = Buffer.concat(fragChunks).toString('utf8');
+            fragChunks = [];
+            try {
+              const msg = JSON.parse(fullText);
+              if (msg.id === 1) {
+                finish(msg.result || null);
+                return;
+              }
+            } catch {}
+          }
+        }
+      }
+    });
+  });
+}
+
+async function cdpEvalOnTab(tab, expression) {
+  const res = await cdpSendToTab(tab, 'Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (res && res.result && Object.prototype.hasOwnProperty.call(res.result, 'value')) {
+    return res.result.value;
+  }
+  return null;
+}
+
+async function cdpEval(expression, preferCallTab = true) {
+  const tabs = await listCdpTabs();
+  const tab = pickBestTab(tabs, preferCallTab);
+  if (!tab) return null;
+  return await cdpEvalOnTab(tab, expression);
+}
+
+async function navigateChromium(targetUrl) {
+  const tabs = await listCdpTabs();
+  const mainTab = pickBestTab(tabs, false);
+  if (mainTab) {
+    await fetch(`http://127.0.0.1:${CDP_PORT}/json/activate/${mainTab.id}`).catch(() => {});
+    const navRes = await cdpSendToTab(mainTab, 'Page.navigate', { url: targetUrl });
+    if (navRes) return true;
+  }
+  await runCmd('xdotool', ['key', 'ctrl+l']);
+  await sleep(80);
+  await runCmd('xdotool', ['type', '--delay', '5', targetUrl]);
+  await sleep(50);
+  await runCmd('xdotool', ['key', 'Return']);
+  return true;
+}
+
+async function inspectPageState() {
+  const tabs = await listCdpTabs();
+  const ordered = [];
+  const callTab = pickBestTab(tabs, true);
+  if (callTab) ordered.push(callTab);
+  for (const t of tabs) {
+    if (!callTab || t.id !== callTab.id) ordered.push(t);
+  }
+  if (!ordered.length) {
+    return { ok: true, status: 'starting', callerName: '', hasCallButtons: false, url: '', audioClients: audioClients.size };
+  }
+
+  const expr = `(() => {
+    const url = location.href || '';
+    const bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 2500) : '';
+    const hasPass = !!document.querySelector('input[type="password"], input[name="pass"]');
+    const hasEmail = !!document.querySelector('input[name="email"], input[id="email"]');
+    if (url.includes('two_step_verification') || url.includes('checkpoint')) {
+      return { status: 'needs_2fa', callerName: '', hasCallButtons: false, url };
+    }
+    if (hasPass && (hasEmail || url.includes('login'))) {
+      return { status: 'needs_login', callerName: '', hasCallButtons: false, url };
+    }
+    const isMatch = (el, terms) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const txt = (el.innerText || '').toLowerCase();
+      const title = (el.getAttribute('title') || '').toLowerCase();
+      const hay = aria + ' ' + txt + ' ' + title;
+      return terms.some((t) => hay.includes(t));
+    };
+    const buttons = Array.from(document.querySelectorAll('[role="button"], button, a[role="button"]'));
+    const answerBtn = buttons.find((b) => isMatch(b, ['answer', 'accept call', 'accept', 'رد', 'قبول', 'الرد']));
+    const declineBtn = buttons.find((b) => isMatch(b, ['decline', 'ignore call', 'رفض', 'تجاهل']));
+    const endBtn = buttons.find((b) => isMatch(b, ['leave call', 'end call', 'hang up', 'إنهاء المكالمة', 'مغادرة المكالمة', 'إنهاء']));
+    const lower = bodyText.toLowerCase();
+    if (answerBtn && (declineBtn || lower.includes('incoming') || lower.includes('calling you') || bodyText.includes('يتصل بك') || bodyText.includes('مكالمة واردة'))) {
+      const h = document.querySelector('[role="dialog"] h1, [role="dialog"] h2, [role="dialog"] span[dir="auto"], h1, h2');
+      const callerName = h ? (h.innerText || '').trim().slice(0, 60) : '';
+      return { status: 'incoming_call', callerName, hasCallButtons: false, url };
+    }
+    if (endBtn || url.includes('groupcall')) {
+      const isRinging = lower.includes('calling...') || lower.includes('ringing') || bodyText.includes('جاري الاتصال') || bodyText.includes('يرن');
+      return { status: isRinging ? 'ringing' : 'in_call', callerName: '', hasCallButtons: false, url };
+    }
+    const audioCallBtn = buttons.find((b) => isMatch(b, ['start a voice call', 'start an audio call', 'voice call', 'audio call', 'بدء مكالمة صوتية', 'مكالمة صوتية']));
+    const videoCallBtn = buttons.find((b) => isMatch(b, ['start a video call', 'video call', 'بدء مكالمة فيديو', 'مكالمة فيديو']));
+    return { status: 'ready', callerName: '', hasCallButtons: !!(audioCallBtn || videoCallBtn), url };
+  })()`;
+
+  for (const tab of ordered) {
+    const res = await cdpEvalOnTab(tab, expr);
+    if (res && (res.status === 'incoming_call' || res.status === 'in_call' || res.status === 'ringing')) {
+      await fetch(`http://127.0.0.1:${CDP_PORT}/json/activate/${tab.id}`).catch(() => {});
+      return { ok: true, ...res, autoDialState, audioClients: audioClients.size };
+    }
+  }
+
+  const primary = await cdpEvalOnTab(ordered[0], expr);
+  if (primary) {
+    return { ok: true, ...primary, autoDialState, audioClients: audioClients.size };
+  }
+  return { ok: true, status: 'loading', callerName: '', hasCallButtons: false, url: ordered[0].url || '', autoDialState, audioClients: audioClients.size };
+}
+
+async function dismissCookieBannerIfPresent(tab) {
+  await cdpEvalOnTab(tab, `(() => {
+    const btns = Array.from(document.querySelectorAll('[role="button"], button'));
+    const b = btns.find((el) => {
+      const t = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+      return t.includes('allow all cookies') || t.includes('decline optional cookies') || t.includes('السماح بملفات تعريف الارتباط');
+    });
+    if (b) { b.click(); return true; }
+    return false;
+  })()`);
+}
+
+async function clickElementViaXdotoolAndDom(tab, matchTerms) {
+  const termsJson = JSON.stringify(matchTerms);
+  const pos = await cdpEvalOnTab(tab, `(() => {
+    const terms = ${termsJson};
+    const btns = Array.from(document.querySelectorAll('[role="button"], button, a[role="button"]'));
+    for (const el of btns) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const hay = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+      if (terms.some((t) => hay.includes(t))) {
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r2 = el.getBoundingClientRect();
+        return { x: Math.round(r2.left + r2.width / 2), y: Math.round(r2.top + r2.height / 2) };
+      }
+    }
+    return null;
+  })()`);
+  if (!pos) return false;
+  await fetch(`http://127.0.0.1:${CDP_PORT}/json/activate/${tab.id}`).catch(() => {});
+  await sleep(120);
+  // Real X11 hardware click satisfies WebRTC user-gesture checks reliably
+  await runCmd('xdotool', ['mousemove', '--sync', String(pos.x), String(pos.y), 'click', '1']);
+  return true;
+}
+
+async function autoDialThread(uid, mode, gen) {
+  autoDialState = 'dialing';
+  const targetTerms = mode === 'video'
+    ? ['start a video call', 'video call', 'بدء مكالمة فيديو', 'مكالمة فيديو']
+    : ['start a voice call', 'start an audio call', 'voice call', 'audio call', 'بدء مكالمة صوتية', 'مكالمة صوتية'];
+
+  for (let i = 0; i < 24; i++) {
+    if (gen !== autoDialGen) return;
+    await sleep(650);
+    if (gen !== autoDialGen) return;
+
+    const tabs = await listCdpTabs();
+    const tab = pickBestTab(tabs, false);
+    if (!tab) continue;
+
+    await dismissCookieBannerIfPresent(tab);
+
+    const state = await cdpEvalOnTab(tab, `(() => {
+      const url = location.href || '';
+      const hasPass = !!document.querySelector('input[type="password"], input[name="pass"]');
+      if (hasPass) return 'needs_login';
+      if (url.includes('two_step_verification') || url.includes('checkpoint')) return 'needs_2fa';
+      return url;
+    })()`);
+
+    if (state === 'needs_login' || state === 'needs_2fa') {
+      autoDialState = 'needs_login';
+      return;
+    }
+
+    if (uid && typeof state === 'string' && !state.includes(uid) && i < 6) {
+      continue;
+    }
+
+    const clicked = await clickElementViaXdotoolAndDom(tab, targetTerms);
+    if (clicked) {
+      autoDialState = 'clicked';
+      return;
+    }
+  }
+  if (gen === autoDialGen) {
+    autoDialState = 'timeout';
+  }
+}
+
+async function performAutoLogin(email, password) {
+  const tabs = await listCdpTabs();
+  const tab = pickBestTab(tabs, false);
+  if (!tab) return false;
+  await fetch(`http://127.0.0.1:${CDP_PORT}/json/activate/${tab.id}`).catch(() => {});
+  await dismissCookieBannerIfPresent(tab);
+
+  const ok = await cdpEvalOnTab(tab, `((email, password) => {
+    const emailEl = document.querySelector('input[name="email"], input#email, input[type="email"]');
+    const passEl = document.querySelector('input[name="pass"], input#pass, input[type="password"]');
+    if (!passEl) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    if (emailEl && email) {
+      emailEl.focus();
+      setter.call(emailEl, email);
+      emailEl.dispatchEvent(new Event('input', { bubbles: true }));
+      emailEl.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    passEl.focus();
+    setter.call(passEl, password);
+    passEl.dispatchEvent(new Event('input', { bubbles: true }));
+    passEl.dispatchEvent(new Event('change', { bubbles: true }));
+    const btn = document.querySelector('button[name="login"], button#loginbutton, button[type="submit"], [role="button"][tabindex="0"]');
+    if (btn) {
+      btn.click();
+    } else if (passEl.form) {
+      passEl.form.submit();
+    }
+    return true;
+  })(${JSON.stringify(email)}, ${JSON.stringify(password)})`);
+
+  if (ok) {
+    await sleep(300);
+    await runCmd('xdotool', ['key', 'Return']);
+  }
+  return !!ok;
+}
+
+async function clickAcrossAllTabs(matchTerms, closePopupAfter = false) {
+  const tabs = await listCdpTabs();
+  const ordered = [];
+  const callTab = pickBestTab(tabs, true);
+  if (callTab) ordered.push(callTab);
+  for (const t of tabs) {
+    if (!callTab || t.id !== callTab.id) ordered.push(t);
+  }
+  let anyClicked = false;
+  for (const tab of ordered) {
+    const clicked = await clickElementViaXdotoolAndDom(tab, matchTerms);
+    if (clicked) {
+      anyClicked = true;
+      if (closePopupAfter && (tab.url || '').includes('groupcall')) {
+        await sleep(500);
+        await fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${tab.id}`).catch(() => {});
+      }
+      break;
+    }
+  }
+  return anyClicked;
+}
+
+function captureScreenJpeg() {
+  return new Promise((resolve) => {
+    const now = Date.now();
+    if (lastJpeg && now - lastJpegAt < 110) {
+      resolve(lastJpeg);
+      return;
+    }
+    if (captureInFlight) {
+      resolve(lastJpeg);
+      return;
+    }
+    captureInFlight = true;
+    const ff = spawn('ffmpeg', [
+      '-loglevel', 'error',
+      '-f', 'x11grab',
+      '-video_size', `${SCREEN_W}x${SCREEN_H}`,
+      '-i', ':99.0',
+      '-vframes', '1',
+      '-q:v', '6',
+      '-f', 'image2',
+      '-vcodec', 'mjpeg',
+      'pipe:1',
+    ]);
+    const chunks = [];
+    ff.stdout.on('data', (d) => chunks.push(d));
+    ff.on('close', () => {
+      captureInFlight = false;
+      if (chunks.length > 0) {
+        lastJpeg = Buffer.concat(chunks);
+        lastJpegAt = Date.now();
+      }
+      resolve(lastJpeg);
+    });
+    ff.on('error', () => {
+      captureInFlight = false;
+      resolve(lastJpeg);
+    });
+  });
+}
+
+function checkToken(reqUrl, headers) {
+  if (!BRIDGE_TOKEN) return true;
+  const auth = headers.authorization || '';
+  if (auth === `Bearer ${BRIDGE_TOKEN}`) return true;
+  const qToken = reqUrl.searchParams.get('token') || '';
+  return qToken === BRIDGE_TOKEN;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    const bodyChunks = [];
+    req.on('data', (c) => bodyChunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(bodyChunks).toString('utf8') || '{}'));
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}
+
+/* ---- Minimal RFC 6455 WebSocket Binary Frame Encoder/Decoder ---- */
+function makeWsBinaryFrame(payload) {
+  const len = payload.length;
+  if (len < 126) {
+    const out = Buffer.allocUnsafe(2 + len);
+    out[0] = 0x82;
+    out[1] = len;
+    payload.copy(out, 2);
+    return out;
+  }
+  const out = Buffer.allocUnsafe(4 + len);
+  out[0] = 0x82;
+  out[1] = 126;
+  out.writeUInt16BE(len, 2);
+  payload.copy(out, 4);
+  return out;
+}
+
+function broadcastAudioFrame(pcm320) {
+  const frame = makeWsBinaryFrame(pcm320);
+  for (const sock of audioClients) {
+    if (!sock.destroyed && sock.writable) {
+      sock.write(frame);
+    } else {
+      audioClients.delete(sock);
+    }
+  }
+}
+
+function attachWsAudioSocket(socket) {
+  audioClients.add(socket);
+  let buf = Buffer.alloc(0);
+
+  socket.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const b0 = buf[0];
+      const b1 = buf[1];
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let plen = b1 & 0x7f;
+      let offset = 2;
+
+      if (plen === 126) {
+        if (buf.length < 4) return;
+        plen = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (plen === 127) {
+        if (buf.length < 10) return;
+        plen = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + plen) return;
+
+      let payload = buf.subarray(offset + maskLen, offset + maskLen + plen);
+      if (masked) {
+        const mask = buf.subarray(offset, offset + 4);
+        const unmasked = Buffer.allocUnsafe(plen);
+        for (let i = 0; i < plen; i++) {
+          unmasked[i] = payload[i] ^ mask[i & 3];
+        }
+        payload = unmasked;
+      }
+      buf = buf.subarray(offset + maskLen + plen);
+
+      if (opcode === 0x08) {
+        socket.end();
+        audioClients.delete(socket);
+        return;
+      }
+      if (opcode === 0x09) {
+        const pong = Buffer.allocUnsafe(2 + payload.length);
+        pong[0] = 0x8a;
+        pong[1] = Math.min(125, payload.length);
+        payload.copy(pong, 2, 0, Math.min(125, payload.length));
+        socket.write(pong);
+        continue;
+      }
+      if (opcode === 0x02 && payload.length > 0 && micFd) {
+        lastMicWriteAt = Date.now();
+        try { fs.writeSync(micFd, payload); } catch {}
+      }
+    }
+  });
+
+  socket.on('close', () => audioClients.delete(socket));
+  socket.on('error', () => audioClients.delete(socket));
+}
+
+const server = http.createServer(async (req, res) => {
+  const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+  if (reqUrl.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, audioClients: audioClients.size, width: SCREEN_W, height: SCREEN_H }));
+    return;
+  }
+
+  if (!checkToken(reqUrl, req.headers)) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized' }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/status') {
+    const st = await inspectPageState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(st));
+    return;
+  }
+
+  if (reqUrl.pathname === '/screen.jpg') {
+    const img = await captureScreenJpeg();
+    if (!img) {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('Capturing screen...');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'Cache-Control': 'no-store',
+      'Content-Length': img.length,
+    });
+    res.end(img);
+    return;
+  }
+
+  if (reqUrl.pathname === '/call') {
+    const uid = (reqUrl.searchParams.get('uid') || '').replace(/[^0-9]/g, '');
+    const mode = reqUrl.searchParams.get('mode') === 'video' ? 'video' : 'audio';
+    const autoDial = reqUrl.searchParams.get('auto') !== '0';
+    const targetUrl = uid ? `https://www.messenger.com/t/${uid}` : 'https://www.messenger.com/';
+    autoDialGen++;
+    const gen = autoDialGen;
+    await navigateChromium(targetUrl);
+    if (uid && autoDial) {
+      autoDialThread(uid, mode, gen).catch(() => {});
+    } else {
+      autoDialState = 'idle';
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, url: targetUrl, mode, autoDial: !!(uid && autoDial) }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/login' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const ok = await performAutoLogin(String(body.email || ''), String(body.password || ''));
+    await sleep(1200);
+    const st = await inspectPageState();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok, ...st }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/answer' && req.method === 'POST') {
+    const ok = await clickAcrossAllTabs(['answer', 'accept call', 'accept', 'رد', 'قبول', 'الرد'], false);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/hangup' && req.method === 'POST') {
+    autoDialGen++;
+    autoDialState = 'idle';
+    const ok = await clickAcrossAllTabs(['leave call', 'end call', 'hang up', 'decline', 'ignore call', 'إنهاء المكالمة', 'مغادرة المكالمة', 'إنهاء', 'رفض'], true);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/input' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      if (body.action === 'click') {
+        const x = Math.max(0, Math.min(SCREEN_W - 1, Math.round(Number(body.x) || 0)));
+        const y = Math.max(0, Math.min(SCREEN_H - 1, Math.round(Number(body.y) || 0)));
+        await runCmd('xdotool', ['mousemove', '--sync', String(x), String(y), 'click', '1']);
+      } else if (body.action === 'type') {
+        const text = String(body.text || '');
+        if (text) {
+          await runCmd('xdotool', ['type', '--delay', '12', text]);
+        }
+        if (body.submit) {
+          await runCmd('xdotool', ['key', 'Return']);
+        }
+      } else if (body.action === 'key') {
+        const key = String(body.key || 'Return').replace(/[^a-zA-Z0-9_+]/g, '');
+        if (key) await runCmd('xdotool', ['key', key]);
+      } else if (body.action === 'scroll') {
+        const dy = Number(body.dy) || 0;
+        const btn = dy < 0 ? '4' : '5';
+        await runCmd('xdotool', ['click', '--repeat', '3', btn]);
+      } else if (body.action === 'open' && body.url) {
+        await navigateChromium(String(body.url));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: String(e) }));
+    }
+    return;
+  }
+
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud Messenger</title></head>
+<body style="margin:0;background:#111;color:#fff;font-family:sans-serif;text-align:center;">
+<div style="padding:8px;background:#1f2937">Messenger Cloud Browser Ready (${SCREEN_W}x${SCREEN_H}) &middot; Open inside the iPad app for 2-way voice</div>
+<img id="scr" src="/screen.jpg" style="max-width:100%;height:auto;cursor:pointer"/>
+<script>
+var img=document.getElementById('scr');
+setInterval(function(){img.src='/screen.jpg?t='+Date.now();},600);
+img.onclick=function(e){
+  var r=img.getBoundingClientRect();
+  var x=(e.clientX-r.left)*(${SCREEN_W}/r.width);
+  var y=(e.clientY-r.top)*(${SCREEN_H}/r.height);
+  var xh=new XMLHttpRequest();xh.open('POST','/input',true);xh.setRequestHeader('Content-Type','application/json');
+  xh.send(JSON.stringify({action:'click',x:x,y:y}));
+};
+</script></body></html>`);
+});
+
+server.on('upgrade', (req, socket) => {
+  const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (reqUrl.pathname !== '/audio' || !checkToken(reqUrl, req.headers)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) {
+    socket.destroy();
+    return;
+  }
+  const accept = crypto
+    .createHash('sha1')
+    .update(String(key).trim() + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+    .digest('base64');
+
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+  socket.setNoDelay(true);
+  attachWsAudioSocket(socket);
+});
+
+setupVirtualDisplayAndAudio().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`CloudBrowser Call Bridge listening on :${PORT}`);
+  });
+});

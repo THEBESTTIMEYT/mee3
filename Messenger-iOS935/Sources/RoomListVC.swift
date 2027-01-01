@@ -1,11 +1,15 @@
 import UIKit
-import MobileCoreServices
 
-final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let searchBar = UISearchBar()
     private let refreshControl = UIRefreshControl()
     private let emptyLabel = UILabel()
+
+    private let bottomBar = UIView()
+    private let bottomDivider = UIView()
+    private let chatsTabButton = UIButton(type: .system)
+    private let settingsTabButton = UIButton(type: .system)
 
     private var allRooms: [MatrixRoom] = []
     private var filteredRooms: [MatrixRoom] = []
@@ -14,18 +18,42 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     private var requestedMetadataRooms = Set<String>()
     private var checkedJoinedRooms = false
     private var isBackfillingMetadata = false
-    private var optionsButton: UIBarButtonItem?
+    private var lastRoomsSignature = ""
+    private var selectedRoomId: String?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Theme.surface
         navigationController?.setNavigationBarHidden(false, animated: false)
+        Theme.applyNavBarStyle(navigationController?.navigationBar)
 
         configureNavigationItems()
         setupViews()
+        applyTheme()
         allRooms = MatrixClient.shared.cachedRooms()
-        applyFilter(query: "")
+        if UIDevice.current.userInterfaceIdiom == .pad, let firstCached = allRooms.first {
+            selectedRoomId = firstCached.roomId
+        }
+        applyFilter(query: "", forceReload: true)
         triggerSync()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        syncTimer?.invalidate()
     }
 
     private func configureNavigationItems() {
@@ -38,44 +66,68 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             target: self,
             action: #selector(handleRecoveryKeyTapped)
         )
-        let menuButton = UIBarButtonItem(
-            title: isRTL ? "خيارات" : "Options",
+        let settingsButton = UIBarButtonItem(
+            title: isRTL ? "الإعدادات" : "Settings",
             style: .plain,
             target: self,
-            action: #selector(handleOptionsTapped)
+            action: #selector(handleSettingsTapped)
         )
-        self.optionsButton = menuButton
         navigationItem.rightBarButtonItem = keyButton
-        navigationItem.leftBarButtonItem = menuButton
-        searchBar.placeholder = isRTL ? "بحث في المحادثات" : "Search chats"
+        navigationItem.leftBarButtonItem = settingsButton
+        searchBar.placeholder = isRTL ? "بحث في المحادثات" : "Search"
+        chatsTabButton.setTitle(isRTL ? "💬 الدردشات" : "💬 Chats", for: .normal)
+        settingsTabButton.setTitle(isRTL ? "⚙️ الإعدادات" : "⚙️ Settings", for: .normal)
+    }
+
+    private func applyTheme() {
+        Theme.applyNavBarStyle(navigationController?.navigationBar)
+        view.backgroundColor = Theme.surface
+        tableView.backgroundColor = Theme.surface
+        tableView.separatorColor = Theme.border
+        bottomBar.backgroundColor = Theme.surface
+        bottomDivider.backgroundColor = Theme.border
+        chatsTabButton.setTitleColor(Theme.messengerBlue, for: .normal)
+        settingsTabButton.setTitleColor(Theme.textSecondary, for: .normal)
+        emptyLabel.textColor = Theme.textSecondary
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         configureNavigationItems()
+        applyTheme()
         allRooms = MatrixClient.shared.cachedRooms()
-        applyFilter(query: searchBar.text ?? "")
+        applyFilter(query: searchBar.text ?? "", forceReload: true)
         startPolling()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        syncTimer?.invalidate()
-        syncTimer = nil
+        stopPolling()
+    }
+
+    @objc private func handleEnterBackground() {
+        stopPolling()
+    }
+
+    @objc private func handleEnterForeground() {
+        if isViewLoaded && view.window != nil {
+            triggerSync()
+            startPolling()
+        }
     }
 
     private func setupViews() {
-        searchBar.placeholder = SessionStore.shared.isRTLPreferred() ? "بحث في المحادثات" : "Search chats"
+        searchBar.placeholder = SessionStore.shared.isRTLPreferred() ? "بحث في المحادثات" : "Search"
         searchBar.searchBarStyle = .minimal
         searchBar.delegate = self
-        searchBar.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 48.0)
+        searchBar.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 46.0)
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.dataSource = self
         tableView.delegate = self
         tableView.tableHeaderView = searchBar
         tableView.tableFooterView = UIView()
-        tableView.rowHeight = 72.0
+        tableView.rowHeight = 70.0
         tableView.separatorColor = Theme.border
         tableView.backgroundColor = Theme.surface
         tableView.register(RoomTableCell.self, forCellReuseIdentifier: "RoomCell")
@@ -99,22 +151,60 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             : "Syncing with Matrix/Beeper...\nTap \"4S Key\" to import your Recovery Key and decrypt history."
         view.addSubview(emptyLabel)
 
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.backgroundColor = Theme.surface
+        view.addSubview(bottomBar)
+
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+        bottomDivider.backgroundColor = Theme.border
+        bottomBar.addSubview(bottomDivider)
+
+        chatsTabButton.translatesAutoresizingMaskIntoConstraints = false
+        chatsTabButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 13.5)
+        chatsTabButton.addTarget(self, action: #selector(handleChatsTabTapped), for: .touchUpInside)
+        bottomBar.addSubview(chatsTabButton)
+
+        settingsTabButton.translatesAutoresizingMaskIntoConstraints = false
+        settingsTabButton.titleLabel?.font = UIFont.systemFont(ofSize: 13.5, weight: .medium)
+        settingsTabButton.addTarget(self, action: #selector(handleSettingsTapped), for: .touchUpInside)
+        bottomBar.addSubview(settingsTabButton)
+
         NSLayoutConstraint.activate([
             tableView.topAnchor.constraint(equalTo: topLayoutGuide.bottomAnchor),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            tableView.bottomAnchor.constraint(equalTo: bottomLayoutGuide.topAnchor),
+            tableView.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: bottomLayoutGuide.topAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 46.0),
+
+            bottomDivider.topAnchor.constraint(equalTo: bottomBar.topAnchor),
+            bottomDivider.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1.0),
+
+            chatsTabButton.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor),
+            chatsTabButton.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
+            chatsTabButton.bottomAnchor.constraint(equalTo: bottomBar.bottomAnchor),
+            chatsTabButton.widthAnchor.constraint(equalTo: bottomBar.widthAnchor, multiplier: 0.5),
+
+            settingsTabButton.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor),
+            settingsTabButton.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
+            settingsTabButton.bottomAnchor.constraint(equalTo: bottomBar.bottomAnchor),
+            settingsTabButton.widthAnchor.constraint(equalTo: bottomBar.widthAnchor, multiplier: 0.5),
 
             emptyLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            emptyLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 320.0)
+            emptyLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 300.0)
         ])
     }
 
     private func startPolling() {
         syncTimer?.invalidate()
         syncTimer = Timer.scheduledTimer(
-            timeInterval: 4.0,
+            timeInterval: 5.0,
             target: self,
             selector: #selector(handlePollTick),
             userInfo: nil,
@@ -122,8 +212,19 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         )
     }
 
+    private func stopPolling() {
+        syncTimer?.invalidate()
+        syncTimer = nil
+    }
+
     @objc private func handlePollTick() {
         triggerSync()
+    }
+
+    @objc private func handleChatsTabTapped() {
+        if !filteredRooms.isEmpty {
+            tableView.scrollToRow(at: IndexPath(row: 0, section: 0), at: .top, animated: true)
+        }
     }
 
     @objc private func handleRefresh() {
@@ -203,6 +304,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
                 strongSelf.title = isRTL ? "الدردشات" : "Chats"
                 strongSelf.allRooms = batch.roomsUpdated
                 strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
+                strongSelf.autoSelectFirstRoomIfNeeded()
                 if strongSelf.allRooms.count <= 1 {
                     strongSelf.fetchJoinedRoomsIfNeeded()
                 } else {
@@ -212,7 +314,27 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         }
     }
 
-    private func applyFilter(query: String) {
+    private func autoSelectFirstRoomIfNeeded() {
+        guard let split = splitViewController,
+              !split.isCollapsed,
+              selectedRoomId == nil,
+              let firstRoom = allRooms.first else {
+            return
+        }
+        openRoom(firstRoom)
+    }
+
+    private func buildRoomsSignature(_ rooms: [MatrixRoom]) -> String {
+        let pinned = SessionStore.shared.loadPinnedRoomIds()
+        var parts = [String]()
+        for r in rooms.prefix(25) {
+            let p = pinned.contains(r.roomId) ? "1" : "0"
+            parts.append("\(r.roomId):\(r.lastTimestampMs):\(r.unreadCount):\(p):\(r.lastMessagePreview.prefix(12))")
+        }
+        return "\(rooms.count)|\(selectedRoomId ?? "")|" + parts.joined(separator: ";")
+    }
+
+    private func applyFilter(query: String, forceReload: Bool = false) {
         let trimmed = query.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).lowercased()
         if trimmed.isEmpty {
             filteredRooms = allRooms
@@ -223,13 +345,32 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             }
         }
         emptyLabel.isHidden = !filteredRooms.isEmpty
-        tableView.reloadData()
+        let sig = buildRoomsSignature(filteredRooms)
+        if forceReload || sig != lastRoomsSignature {
+            lastRoomsSignature = sig
+            tableView.reloadData()
+        }
     }
 
     private func togglePin(for roomId: String) {
         SessionStore.shared.togglePinRoom(roomId)
         allRooms = MatrixClient.shared.cachedRooms()
-        applyFilter(query: searchBar.text ?? "")
+        applyFilter(query: searchBar.text ?? "", forceReload: true)
+    }
+
+    private func openRoom(_ room: MatrixRoom) {
+        selectedRoomId = room.roomId
+        lastRoomsSignature = buildRoomsSignature(filteredRooms)
+        tableView.reloadData()
+
+        let timelineVC = RoomTimelineVC(room: room)
+        if let split = splitViewController, !split.isCollapsed {
+            let detailNav = UINavigationController(rootViewController: timelineVC)
+            Theme.applyNavBarStyle(detailNav.navigationBar)
+            split.showDetailViewController(detailNav, sender: self)
+        } else {
+            navigationController?.pushViewController(timelineVC, animated: true)
+        }
     }
 
     @objc private func handleTableLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -253,8 +394,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             self?.togglePin(for: room.roomId)
         })
         sheet.addAction(UIAlertAction(title: isRTL ? "فتح المحادثة" : "Open Chat", style: .default) { [weak self] _ in
-            let timelineVC = RoomTimelineVC(room: room)
-            self?.navigationController?.pushViewController(timelineVC, animated: true)
+            self?.openRoom(room)
         })
         sheet.addAction(UIAlertAction(title: isRTL ? "إلغاء" : "Cancel", style: .cancel, handler: nil))
 
@@ -270,114 +410,37 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         present(sheet, animated: true, completion: nil)
     }
 
-    @objc private func handleOptionsTapped() {
-        let isRTL = SessionStore.shared.isRTLPreferred()
-        let sheet = UIAlertController(
-            title: isRTL ? "خيارات التطبيق" : "App Options",
-            message: nil,
-            preferredStyle: .actionSheet
-        )
-
-        sheet.addAction(UIAlertAction(
-            title: isRTL ? "اختيار صورة خلفية للمحادثات" : "Choose Chat Wallpaper",
-            style: .default
-        ) { [weak self] _ in
-            self?.presentWallpaperPicker()
-        })
-
-        if SessionStore.shared.loadWallpaperData() != nil {
-            sheet.addAction(UIAlertAction(
-                title: isRTL ? "إزالة الخلفية والعودة للوضع الافتراضي" : "Reset Wallpaper",
-                style: .destructive
-            ) { _ in
-                SessionStore.shared.clearWallpaper()
-            })
+    @objc private func handleSettingsTapped() {
+        let settingsVC = SettingsVC()
+        settingsVC.onAppearanceChanged = { [weak self] in
+            guard let strongSelf = self else {
+                return
+            }
+            strongSelf.configureNavigationItems()
+            strongSelf.applyTheme()
+            strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "", forceReload: true)
+            if let currentId = strongSelf.selectedRoomId,
+               let activeRoom = MatrixClient.shared.room(for: currentId),
+               let split = strongSelf.splitViewController,
+               !split.isCollapsed {
+                let detailNav = UINavigationController(rootViewController: RoomTimelineVC(room: activeRoom))
+                Theme.applyNavBarStyle(detailNav.navigationBar)
+                split.showDetailViewController(detailNav, sender: strongSelf)
+            }
         }
-
-        sheet.addAction(UIAlertAction(
-            title: isRTL ? "Switch to English (LTR)" : "التبديل إلى العربية (RTL)",
-            style: .default
-        ) { [weak self] _ in
-            let next = !SessionStore.shared.isRTLPreferred()
-            SessionStore.shared.setRTLPreferred(next)
-            Theme.applyGlobalAppearance()
-            self?.configureNavigationItems()
-            self?.tableView.reloadData()
-        })
-
-        sheet.addAction(UIAlertAction(
-            title: isRTL ? "تسجيل الخروج" : "Log Out",
-            style: .destructive
-        ) { [weak self] _ in
-            self?.handleLogoutTapped()
-        })
-
-        sheet.addAction(UIAlertAction(
-            title: isRTL ? "إلغاء" : "Cancel",
-            style: .cancel,
-            handler: nil
-        ))
-
-        if let popover = sheet.popoverPresentationController {
-            popover.barButtonItem = optionsButton
+        settingsVC.onKeysImported = { [weak self] in
+            guard let strongSelf = self else {
+                return
+            }
+            for room in strongSelf.allRooms {
+                _ = MatrixClient.shared.retryDecryptMessages(in: room.roomId)
+            }
+            strongSelf.allRooms = MatrixClient.shared.cachedRooms()
+            strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "", forceReload: true)
         }
-        present(sheet, animated: true, completion: nil)
-    }
-
-    private func presentWallpaperPicker() {
-        guard UIImagePickerController.isSourceTypeAvailable(.photoLibrary) else {
-            return
-        }
-        let picker = UIImagePickerController()
-        picker.sourceType = .photoLibrary
-        picker.mediaTypes = [kUTTypeImage as String]
-        picker.delegate = self
-        picker.modalPresentationStyle = .popover
-        if let popover = picker.popoverPresentationController {
-            popover.barButtonItem = optionsButton
-        }
-        present(picker, animated: true, completion: nil)
-    }
-
-    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true, completion: nil)
-    }
-
-    func imagePickerController(
-        _ picker: UIImagePickerController,
-        didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-    ) {
-        picker.dismiss(animated: true, completion: nil)
-        guard let pickedImage = info[.originalImage] as? UIImage else {
-            return
-        }
-        let resized = resizeImageIfNeeded(pickedImage, maxDimension: 1800.0)
-        if let jpegData = resized.jpegData(compressionQuality: 0.82) {
-            SessionStore.shared.saveWallpaperData(jpegData)
-            let isRTL = SessionStore.shared.isRTLPreferred()
-            let alert = UIAlertController(
-                title: isRTL ? "تم حفظ الخلفية" : "Wallpaper Saved",
-                message: isRTL ? "ستظهر الخلفية الجديدة داخل جميع المحادثات." : "Your selected photo is now set as the chat background.",
-                preferredStyle: .alert
-            )
-            alert.addAction(UIAlertAction(title: isRTL ? "حسناً" : "OK", style: .default, handler: nil))
-            present(alert, animated: true, completion: nil)
-        }
-    }
-
-    private func resizeImageIfNeeded(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
-        let size = image.size
-        let longest = max(size.width, size.height)
-        if longest <= maxDimension || longest <= 0 {
-            return image
-        }
-        let scale = maxDimension / longest
-        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-        UIGraphicsBeginImageContextWithOptions(targetSize, false, 1.0)
-        image.draw(in: CGRect(origin: .zero, size: targetSize))
-        let scaled = UIGraphicsGetImageFromCurrentImageContext()
-        UIGraphicsEndImageContext()
-        return scaled ?? image
+        let nav = UINavigationController(rootViewController: settingsVC)
+        nav.modalPresentationStyle = .formSheet
+        present(nav, animated: true, completion: nil)
     }
 
     @objc private func handleRecoveryKeyTapped() {
@@ -390,23 +453,16 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
                 _ = MatrixClient.shared.retryDecryptMessages(in: room.roomId)
             }
             strongSelf.allRooms = MatrixClient.shared.cachedRooms()
-            strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "")
+            strongSelf.applyFilter(query: strongSelf.searchBar.text ?? "", forceReload: true)
         }
         let nav = UINavigationController(rootViewController: recoveryVC)
         nav.modalPresentationStyle = .formSheet
         present(nav, animated: true, completion: nil)
     }
 
-    private func handleLogoutTapped() {
-        MatrixClient.shared.logout()
-        if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
-            appDelegate.switchRoot(to: LoginVC())
-        }
-    }
-
     // MARK: - UISearchBarDelegate
     func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
-        applyFilter(query: searchText)
+        applyFilter(query: searchText, forceReload: true)
     }
 
     func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
@@ -423,15 +479,15 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             return UITableViewCell()
         }
         let room = filteredRooms[indexPath.row]
-        cell.configure(with: room)
+        let isSelected = (selectedRoomId == room.roomId)
+        cell.configure(with: room, isSelected: isSelected)
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         let room = filteredRooms[indexPath.row]
-        let timelineVC = RoomTimelineVC(room: room)
-        navigationController?.pushViewController(timelineVC, animated: true)
+        openRoom(room)
     }
 
     func tableView(_ tableView: UITableView, editActionsForRowAt indexPath: IndexPath) -> [UITableViewRowAction]? {
@@ -457,7 +513,6 @@ private final class RoomTableCell: UITableViewCell {
     private let nameLabel = UILabel()
     private let previewLabel = UILabel()
     private let timeLabel = UILabel()
-    private let metaLabel = UILabel()
     private let unreadBadge = UILabel()
     private var currentAvatarMxc: String?
 
@@ -480,7 +535,7 @@ private final class RoomTableCell: UITableViewCell {
 
     private func setup() {
         avatarView.translatesAutoresizingMaskIntoConstraints = false
-        avatarView.layer.cornerRadius = 24.0
+        avatarView.layer.cornerRadius = 25.0
         avatarView.layer.masksToBounds = true
         contentView.addSubview(avatarView)
 
@@ -497,28 +552,19 @@ private final class RoomTableCell: UITableViewCell {
         avatarView.addSubview(avatarImageView)
 
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
-        nameLabel.font = UIFont.systemFont(ofSize: 16.0, weight: .semibold)
-        nameLabel.textColor = Theme.textPrimary
+        nameLabel.font = UIFont.systemFont(ofSize: 15.5, weight: .semibold)
         contentView.addSubview(nameLabel)
 
         timeLabel.translatesAutoresizingMaskIntoConstraints = false
         timeLabel.font = UIFont.systemFont(ofSize: 12.0)
-        timeLabel.textColor = Theme.textSecondary
         timeLabel.textAlignment = .right
         contentView.addSubview(timeLabel)
 
         previewLabel.translatesAutoresizingMaskIntoConstraints = false
-        previewLabel.font = UIFont.systemFont(ofSize: 14.0)
-        previewLabel.textColor = Theme.textSecondary
+        previewLabel.font = UIFont.systemFont(ofSize: 13.5)
         contentView.addSubview(previewLabel)
 
-        metaLabel.translatesAutoresizingMaskIntoConstraints = false
-        metaLabel.font = UIFont.systemFont(ofSize: 11.5)
-        metaLabel.textColor = Theme.messengerBlue
-        contentView.addSubview(metaLabel)
-
         unreadBadge.translatesAutoresizingMaskIntoConstraints = false
-        unreadBadge.backgroundColor = Theme.messengerBlue
         unreadBadge.textColor = UIColor.white
         unreadBadge.font = UIFont.boldSystemFont(ofSize: 11.0)
         unreadBadge.textAlignment = .center
@@ -527,10 +573,10 @@ private final class RoomTableCell: UITableViewCell {
         contentView.addSubview(unreadBadge)
 
         NSLayoutConstraint.activate([
-            avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16.0),
+            avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14.0),
             avatarView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            avatarView.widthAnchor.constraint(equalToConstant: 48.0),
-            avatarView.heightAnchor.constraint(equalToConstant: 48.0),
+            avatarView.widthAnchor.constraint(equalToConstant: 50.0),
+            avatarView.heightAnchor.constraint(equalToConstant: 50.0),
 
             initialsLabel.centerXAnchor.constraint(equalTo: avatarView.centerXAnchor),
             initialsLabel.centerYAnchor.constraint(equalTo: avatarView.centerYAnchor),
@@ -540,30 +586,39 @@ private final class RoomTableCell: UITableViewCell {
             avatarImageView.trailingAnchor.constraint(equalTo: avatarView.trailingAnchor),
             avatarImageView.bottomAnchor.constraint(equalTo: avatarView.bottomAnchor),
 
-            nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12.0),
+            nameLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 14.0),
             nameLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12.0),
             nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: timeLabel.leadingAnchor, constant: -8.0),
 
-            timeLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 14.0),
-            timeLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16.0),
+            timeLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16.0),
+            timeLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14.0),
 
-            previewLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 3.0),
+            previewLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 4.0),
             previewLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12.0),
             previewLabel.trailingAnchor.constraint(lessThanOrEqualTo: unreadBadge.leadingAnchor, constant: -8.0),
 
-            metaLabel.topAnchor.constraint(equalTo: previewLabel.bottomAnchor, constant: 2.0),
-            metaLabel.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12.0),
-
-            unreadBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16.0),
+            unreadBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14.0),
             unreadBadge.centerYAnchor.constraint(equalTo: previewLabel.centerYAnchor),
             unreadBadge.heightAnchor.constraint(equalToConstant: 20.0),
             unreadBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 20.0)
         ])
     }
 
-    func configure(with room: MatrixRoom) {
+    func configure(with room: MatrixRoom, isSelected: Bool = false) {
         let isPinned = SessionStore.shared.isRoomPinned(room.roomId)
-        backgroundColor = isPinned ? UIColor(red: 238.0 / 255.0, green: 245.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0) : Theme.surface
+        if isSelected {
+            backgroundColor = Theme.pinnedHighlight
+        } else if isPinned {
+            backgroundColor = Theme.pinnedHighlight
+        } else {
+            backgroundColor = Theme.surface
+        }
+
+        nameLabel.textColor = Theme.textPrimary
+        timeLabel.textColor = Theme.textSecondary
+        previewLabel.textColor = room.unreadCount > 0 ? Theme.textPrimary : Theme.textSecondary
+        previewLabel.font = UIFont.systemFont(ofSize: 13.5, weight: room.unreadCount > 0 ? .semibold : .regular)
+        unreadBadge.backgroundColor = Theme.messengerBlue
 
         avatarView.backgroundColor = Theme.avatarColor(for: room.roomId)
         initialsLabel.text = Theme.initials(for: room.displayName)
@@ -603,18 +658,6 @@ private final class RoomTableCell: UITableViewCell {
 
         let isRTL = isRTLPref || TextDirectionHelper.containsArabic(preview)
         previewLabel.textAlignment = isRTL ? .right : .left
-
-        var metaParts = [String]()
-        if isPinned {
-            metaParts.append(isRTLPref ? "مثبت" : "Pinned")
-        }
-        if let bridge = room.bridgeLabel {
-            metaParts.append(bridge)
-        }
-        if room.isEncrypted {
-            metaParts.append("E2EE")
-        }
-        metaLabel.text = metaParts.joined(separator: " · ")
 
         if room.unreadCount > 0 {
             unreadBadge.isHidden = false

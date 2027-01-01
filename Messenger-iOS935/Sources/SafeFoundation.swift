@@ -234,6 +234,20 @@ final class SessionStore {
     private let roomSummariesKey = "com.messenger.ios9.room_summaries"
     private let pinnedRoomsKey = "com.messenger.ios9.pinned_rooms"
     private let lastNotifiedTsKey = "com.messenger.ios9.last_notified_ts"
+    private let darkModeKey = "com.messenger.ios9.dark_mode"
+    private let accentIndexKey = "com.messenger.ios9.chat_accent_idx"
+    private let detailedE2EEKey = "com.messenger.ios9.detailed_e2ee_footer"
+    private let lowRamModeKey = "com.messenger.ios9.low_ram_mode"
+    private let notificationsEnabledKey = "com.messenger.ios9.notifications_enabled"
+    private let jailbreakKeepAliveKey = "com.messenger.ios9.jb_always_on_sync"
+    private let pcCallBridgeKey = "com.messenger.ios9.pc_call_bridge_host"
+    private let sipUserKey = "com.messenger.ios9.sip_username"
+    private let sipPassKey = "com.messenger.ios9.sip_password"
+    private let sipDomainKey = "com.messenger.ios9.sip_domain"
+    private let sipProxyKey = "com.messenger.ios9.sip_proxy"
+    private let roomSipMapKey = "com.messenger.ios9.room_sip_map"
+    private let cloudBrowserURLKey = "com.messenger.ios9.cloud_browser_url"
+    private let cloudBrowserTokenKey = "com.messenger.ios9.cloud_browser_token"
 
     private init() {
         // One-time reset of stale next_batch from older builds so all personal & group rooms resync cleanly.
@@ -321,6 +335,214 @@ final class SessionStore {
 
     func saveLastNotifiedTimestampMs(_ ts: Int64) {
         defaults.set(NSNumber(value: ts), forKey: lastNotifiedTsKey)
+    }
+
+    func isDarkModeEnabled() -> Bool {
+        return defaults.bool(forKey: darkModeKey)
+    }
+
+    func setDarkModeEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: darkModeKey)
+        defaults.synchronize()
+    }
+
+    func chatAccentIndex() -> Int {
+        return defaults.integer(forKey: accentIndexKey)
+    }
+
+    func setChatAccentIndex(_ idx: Int) {
+        defaults.set(idx, forKey: accentIndexKey)
+        defaults.synchronize()
+    }
+
+    func showDetailedE2EEFooter() -> Bool {
+        if defaults.object(forKey: detailedE2EEKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: detailedE2EEKey)
+    }
+
+    func setShowDetailedE2EEFooter(_ enabled: Bool) {
+        defaults.set(enabled, forKey: detailedE2EEKey)
+        defaults.synchronize()
+    }
+
+    func isLowRamModeEnabled() -> Bool {
+        if defaults.object(forKey: lowRamModeKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: lowRamModeKey)
+    }
+
+    func setLowRamModeEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: lowRamModeKey)
+        defaults.synchronize()
+    }
+
+    func isNotificationsEnabled() -> Bool {
+        if defaults.object(forKey: notificationsEnabledKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: notificationsEnabledKey)
+    }
+
+    func setNotificationsEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: notificationsEnabledKey)
+        defaults.synchronize()
+    }
+
+    func isJailbreakAlwaysOnSyncEnabled() -> Bool {
+        if defaults.object(forKey: jailbreakKeepAliveKey) == nil {
+            return true
+        }
+        return defaults.bool(forKey: jailbreakKeepAliveKey)
+    }
+
+    func setJailbreakAlwaysOnSyncEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: jailbreakKeepAliveKey)
+        defaults.synchronize()
+    }
+
+    func savePCCallBridgeHost(_ rawHost: String) {
+        let trimmed = rawHost.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            defaults.removeObject(forKey: pcCallBridgeKey)
+        } else {
+            defaults.set(trimmed, forKey: pcCallBridgeKey)
+        }
+        defaults.synchronize()
+    }
+
+    func loadPCCallBridgeHost() -> String? {
+        guard let raw = defaults.string(forKey: pcCallBridgeKey) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func normalizePCCallBridgeBaseURL(_ rawHost: String) -> String? {
+        var clean = rawHost.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if clean.isEmpty {
+            return nil
+        }
+        while clean.hasSuffix("/") {
+            clean = String(clean.dropLast())
+        }
+        if !clean.hasPrefix("http://") && !clean.hasPrefix("https://") {
+            clean = "http://" + clean
+        }
+        if let schemeRange = clean.range(of: "://") {
+            let afterScheme = String(clean[schemeRange.upperBound...])
+            if !afterScheme.contains(":") {
+                clean += ":8765"
+            }
+        }
+        return clean
+    }
+
+    func pcCallBridgePowerShellScript() -> String {
+        return "$l=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Any,8765);$l.Start();Write-Host 'Messenger Call Bridge Ready (Port 8765)' -ForegroundColor Green;while($true){$c=$l.AcceptTcpClient();try{$s=$c.GetStream();$r=New-Object System.IO.StreamReader($s);$req=$r.ReadLine();if($req -match 'GET /call\\?([^ ]+)'){$q=$Matches[1];$uid='';if($q -match 'uid=([0-9]+)'){$uid=$Matches[1]};$u=if($uid){\"https://www.messenger.com/t/$uid\"}else{\"https://www.messenger.com/\"};Write-Host \"Opening $u\";Start-Process $u};$b=[Text.Encoding]::UTF8.GetBytes(\"HTTP/1.1 200 OK`r`nContent-Type: application/json`r`nContent-Length: 11`r`nConnection: close`r`n`r`n{`\"ok`\":true}\");$s.Write($b,0,$b.Length);$s.Flush()}catch{}finally{$c.Close()}}"
+    }
+
+    func saveSipAccount(username: String, password: String, domain: String, proxy: String) {
+        let u = username.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let d = domain.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        let p = proxy.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if u.isEmpty || password.isEmpty {
+            clearSipAccount()
+            return
+        }
+        let finalDomain = d.isEmpty ? "sip2sip.info" : d
+        let finalProxy: String
+        if !p.isEmpty {
+            finalProxy = p
+        } else if finalDomain.lowercased() == "sip2sip.info" {
+            finalProxy = "proxy.sipthor.net"
+        } else {
+            finalProxy = finalDomain
+        }
+        defaults.set(u, forKey: sipUserKey)
+        defaults.set(password, forKey: sipPassKey)
+        defaults.set(finalDomain, forKey: sipDomainKey)
+        defaults.set(finalProxy, forKey: sipProxyKey)
+        defaults.synchronize()
+    }
+
+    func loadSipAccount() -> (username: String, password: String, domain: String, proxy: String)? {
+        guard let u = defaults.string(forKey: sipUserKey), !u.isEmpty,
+              let pw = defaults.string(forKey: sipPassKey), !pw.isEmpty else {
+            return nil
+        }
+        let d = defaults.string(forKey: sipDomainKey) ?? "sip2sip.info"
+        let p = defaults.string(forKey: sipProxyKey) ?? (d.lowercased() == "sip2sip.info" ? "proxy.sipthor.net" : d)
+        return (u, pw, d, p)
+    }
+
+    func clearSipAccount() {
+        defaults.removeObject(forKey: sipUserKey)
+        defaults.removeObject(forKey: sipPassKey)
+        defaults.removeObject(forKey: sipDomainKey)
+        defaults.removeObject(forKey: sipProxyKey)
+        defaults.synchronize()
+    }
+
+    func saveRoomSipUri(_ uri: String, forRoomId roomId: String) {
+        guard !roomId.isEmpty else {
+            return
+        }
+        var map = (defaults.dictionary(forKey: roomSipMapKey) as? [String: String]) ?? [:]
+        let clean = uri.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if clean.isEmpty {
+            map.removeValue(forKey: roomId)
+        } else {
+            map[roomId] = clean
+        }
+        defaults.set(map, forKey: roomSipMapKey)
+        defaults.synchronize()
+    }
+
+    func loadRoomSipUri(forRoomId roomId: String) -> String? {
+        guard !roomId.isEmpty else {
+            return nil
+        }
+        let map = (defaults.dictionary(forKey: roomSipMapKey) as? [String: String]) ?? [:]
+        return map[roomId]
+    }
+
+    func saveCloudBrowserURL(_ rawUrl: String, token: String) {
+        var clean = rawUrl.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        while clean.hasSuffix("/") {
+            clean = String(clean.dropLast())
+        }
+        if clean.isEmpty {
+            defaults.removeObject(forKey: cloudBrowserURLKey)
+            defaults.removeObject(forKey: cloudBrowserTokenKey)
+        } else {
+            if !clean.hasPrefix("https://") && !clean.hasPrefix("http://") {
+                clean = "https://" + clean
+            }
+            defaults.set(clean, forKey: cloudBrowserURLKey)
+            let cleanTok = token.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+            if cleanTok.isEmpty {
+                defaults.removeObject(forKey: cloudBrowserTokenKey)
+            } else {
+                defaults.set(cleanTok, forKey: cloudBrowserTokenKey)
+            }
+        }
+        defaults.synchronize()
+    }
+
+    func loadCloudBrowserURL() -> String? {
+        guard let raw = defaults.string(forKey: cloudBrowserURLKey) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func loadCloudBrowserToken() -> String {
+        return (defaults.string(forKey: cloudBrowserTokenKey) ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
     }
 
     private func wallpaperFileURL() -> URL? {

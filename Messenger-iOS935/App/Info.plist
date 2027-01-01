@@ -65,6 +65,13 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>voip</string>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>rdp</string>
+		<string>msrdp</string>
+		<string>splashtop</string>
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose photos, videos, and chat wallpapers to share in Messenger.</string>
