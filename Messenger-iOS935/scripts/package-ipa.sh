@@ -123,11 +123,21 @@ while [ -n "${QUEUE}" ]; do
       fi
     fi
 
+    CURRENT_ID="$(otool -D "${FRAMEWORKS_DIR}/${dylib}" 2>/dev/null | sed -n '2p' | xargs || true)"
+    HAS_USR_SWIFT="$(otool -L "${FRAMEWORKS_DIR}/${dylib}" 2>/dev/null | awk 'NR>2 && /\/usr\/lib\/swift\/libswift.*\.dylib/{print $1}' || true)"
+    if [ "${CURRENT_ID}" != "@rpath/${dylib}" ]; then
+      install_name_tool -id "@rpath/${dylib}" "${FRAMEWORKS_DIR}/${dylib}" || echo "    ! Skipped -id rewrite on ${dylib} (current: ${CURRENT_ID})"
+    fi
+    if [ -n "${HAS_USR_SWIFT}" ]; then
+      for abs_lib in ${HAS_USR_SWIFT}; do
+        base_name="$(basename "${abs_lib}")"
+        echo "    ~ Rewriting ${abs_lib} -> @rpath/${base_name} in ${dylib}"
+        install_name_tool -change "${abs_lib}" "@rpath/${base_name}" "${FRAMEWORKS_DIR}/${dylib}" || echo "    ! Failed -change rewrite for ${abs_lib} in ${dylib}"
+      done
+    fi
     if command -v codesign >/dev/null 2>&1; then
       codesign --remove-signature "${FRAMEWORKS_DIR}/${dylib}" 2>/dev/null || true
     fi
-    install_name_tool -id "@rpath/${dylib}" "${FRAMEWORKS_DIR}/${dylib}"
-    rewrite_usr_lib_swift_to_rpath "${FRAMEWORKS_DIR}/${dylib}"
 
     # Check if this dylib has a NON-WEAK dependency on libswiftMetal.dylib
     DYLIB_METAL_REQ="$(otool -L "${FRAMEWORKS_DIR}/${dylib}" 2>/dev/null | awk '/libswiftMetal\.dylib/ && !/, weak\)$/{print $1}' || true)"
