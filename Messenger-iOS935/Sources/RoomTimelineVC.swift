@@ -1297,11 +1297,12 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 480, height: 480)
-        let time = CMTime(seconds: 0.4, preferredTimescale: 600)
+        let time = CMTimeMakeWithSeconds(0.4, preferredTimescale: 600)
         if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
             return UIImage(cgImage: cgImage)
         }
-        if let cgZero = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+        let zeroTime = CMTimeMake(value: 0, timescale: 1)
+        if let cgZero = try? generator.copyCGImage(at: zeroTime, actualTime: nil) {
             return UIImage(cgImage: cgZero)
         }
         return nil
