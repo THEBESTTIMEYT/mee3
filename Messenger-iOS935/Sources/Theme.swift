@@ -115,24 +115,60 @@ enum Theme {
         ]
     }
 
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let sharedCalendar = Calendar.current
+    private static var lastFormatterRTL: Bool?
+    private static let todayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = posixLocale
+        f.dateFormat = "h:mm a"
+        return f
+    }()
+    private static let olderShortFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = posixLocale
+        f.dateFormat = "MMM d"
+        return f
+    }()
+    private static let olderWithTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = posixLocale
+        f.dateFormat = "MMM d, h:mm a"
+        return f
+    }()
+    private static let sectionFullFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = posixLocale
+        f.dateFormat = "MMM d, yyyy, h:mm a"
+        return f
+    }()
+
+    private static func syncFormatterSymbols(isRTL: Bool) {
+        if lastFormatterRTL == isRTL {
+            return
+        }
+        lastFormatterRTL = isRTL
+        let am = isRTL ? "ص" : "AM"
+        let pm = isRTL ? "م" : "PM"
+        todayTimeFormatter.amSymbol = am
+        todayTimeFormatter.pmSymbol = pm
+        olderWithTimeFormatter.amSymbol = am
+        olderWithTimeFormatter.pmSymbol = pm
+        sectionFullFormatter.amSymbol = am
+        sectionFullFormatter.pmSymbol = pm
+    }
+
     static func formatTime(timestampMs: Int64, includeTimeForOlder: Bool = false) -> String {
         if timestampMs <= 0 {
             return ""
         }
         let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
         let isRTL = SessionStore.shared.isRTLPreferred()
-        formatter.amSymbol = isRTL ? "ص" : "AM"
-        formatter.pmSymbol = isRTL ? "م" : "PM"
-
-        let calendar = Calendar.current
-        if calendar.isDateInToday(date) {
-            formatter.dateFormat = "h:mm a"
-        } else {
-            formatter.dateFormat = includeTimeForOlder ? "MMM d, h:mm a" : "MMM d"
+        syncFormatterSymbols(isRTL: isRTL)
+        if sharedCalendar.isDateInToday(date) {
+            return todayTimeFormatter.string(from: date)
         }
-        return formatter.string(from: date)
+        return includeTimeForOlder ? olderWithTimeFormatter.string(from: date) : olderShortFormatter.string(from: date)
     }
 
     static func formatSectionDate(timestampMs: Int64) -> String {
@@ -140,17 +176,13 @@ enum Theme {
             return ""
         }
         let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
         let isRTL = SessionStore.shared.isRTLPreferred()
-        formatter.amSymbol = isRTL ? "ص" : "AM"
-        formatter.pmSymbol = isRTL ? "م" : "PM"
-        if Calendar.current.isDateInToday(date) {
-            formatter.dateFormat = "h:mm a"
-            return isRTL ? "اليوم \(formatter.string(from: date))" : "TODAY, \(formatter.string(from: date))"
+        syncFormatterSymbols(isRTL: isRTL)
+        if sharedCalendar.isDateInToday(date) {
+            let t = todayTimeFormatter.string(from: date)
+            return isRTL ? "اليوم \(t)" : "TODAY, \(t)"
         }
-        formatter.dateFormat = "MMM d, yyyy, h:mm a"
-        return formatter.string(from: date).uppercased()
+        return sectionFullFormatter.string(from: date).uppercased()
     }
 
     static func initials(for name: String) -> String {

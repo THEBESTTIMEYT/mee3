@@ -112,7 +112,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UISplitViewControllerDele
             MatrixClient.shared.sync(timeoutMs: 2500) { _ in }
         }
         startSipMonitorTimer()
-        checkAndPresentIncomingSipCallIfNeeded()
+        if SessionStore.shared.loadSipAccount() != nil {
+            checkAndPresentIncomingSipCallIfNeeded()
+        }
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
@@ -307,10 +309,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UISplitViewControllerDele
         }
     }
 
+    func refreshCallMonitorTimer() {
+        startSipMonitorTimer()
+    }
+
     private func startSipMonitorTimer() {
         sipMonitorTimer?.invalidate()
+        sipMonitorTimer = nil
+        let hasSip = (SessionStore.shared.loadSipAccount() != nil)
+        let hasCloud = !(SessionStore.shared.loadCloudBrowserURL() ?? "").isEmpty
+        guard hasSip || hasCloud else {
+            return
+        }
+        cloudMonitorTicks = 0
         sipMonitorTimer = Timer.scheduledTimer(
-            timeInterval: 0.8,
+            timeInterval: 2.0,
             target: self,
             selector: #selector(handleSipMonitorTick),
             userInfo: nil,
@@ -319,9 +332,11 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UISplitViewControllerDele
     }
 
     @objc private func handleSipMonitorTick() {
-        checkAndPresentIncomingSipCallIfNeeded()
+        if SessionStore.shared.loadSipAccount() != nil {
+            checkAndPresentIncomingSipCallIfNeeded()
+        }
         cloudMonitorTicks += 1
-        if cloudMonitorTicks >= 4 {
+        if cloudMonitorTicks >= 3 {
             cloudMonitorTicks = 0
             checkIncomingCloudBrowserCallIfNeeded()
         }

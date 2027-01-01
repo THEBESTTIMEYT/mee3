@@ -4,21 +4,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     HOME=/home/appuser \
     PULSE_RUNTIME_PATH=/tmp/pulse \
-    XDG_RUNTIME_DIR=/tmp/pulse
+    XDG_RUNTIME_DIR=/tmp/pulse \
+    PORT=10000
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    gnupg \
     chromium \
     xvfb \
-    openbox \
     xdotool \
     pulseaudio \
     pulseaudio-utils \
-    ffmpeg \
     fonts-liberation \
-    fonts-noto-color-emoji \
     fonts-dejavu-core \
     procps \
     && rm -rf /var/lib/apt/lists/*
@@ -37,6 +34,6 @@ WORKDIR /app
 
 COPY --chown=1000:1000 server.mjs /app/server.mjs
 
-EXPOSE 7860
+EXPOSE 10000
 
 CMD ["node", "/app/server.mjs"]

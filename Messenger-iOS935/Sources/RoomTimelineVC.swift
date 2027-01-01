@@ -172,7 +172,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
             return
         }
         refreshTimer = Timer.scheduledTimer(
-            timeInterval: 3.5,
+            timeInterval: 6.0,
             target: self,
             selector: #selector(pollSyncAndRefresh),
             userInfo: nil,
@@ -3383,7 +3383,7 @@ final class CloudBrowserVC: UIViewController {
 
         frameTimer?.invalidate()
         frameTimer = Timer.scheduledTimer(
-            timeInterval: 0.3,
+            timeInterval: 0.65,
             target: self,
             selector: #selector(handleFrameTick),
             userInfo: nil,
@@ -3392,7 +3392,7 @@ final class CloudBrowserVC: UIViewController {
 
         audioPollTimer?.invalidate()
         audioPollTimer = Timer.scheduledTimer(
-            timeInterval: 0.6,
+            timeInterval: 1.2,
             target: self,
             selector: #selector(handleAudioStatusTick),
             userInfo: nil,
@@ -3401,7 +3401,7 @@ final class CloudBrowserVC: UIViewController {
 
         cloudStatusTimer?.invalidate()
         cloudStatusTimer = Timer.scheduledTimer(
-            timeInterval: 1.5,
+            timeInterval: 2.5,
             target: self,
             selector: #selector(handleCloudStatusTick),
             userInfo: nil,
@@ -3620,8 +3620,9 @@ final class CloudBrowserVC: UIViewController {
         if viewW <= 0 || viewH <= 0 {
             return
         }
-        let imgW: CGFloat = 1024.0
-        let imgH: CGFloat = 700.0
+        let imgSize = screenImageView.image?.size ?? CGSize(width: 800.0, height: 540.0)
+        let imgW: CGFloat = imgSize.width > 0 ? imgSize.width : 800.0
+        let imgH: CGFloat = imgSize.height > 0 ? imgSize.height : 540.0
         let scale = min(viewW / imgW, viewH / imgH)
         let drawW = imgW * scale
         let drawH = imgH * scale
@@ -3630,8 +3631,10 @@ final class CloudBrowserVC: UIViewController {
 
         let pt = recognizer.location(in: screenImageView)
         if pt.x >= offX && pt.x <= offX + drawW && pt.y >= offY && pt.y <= offY + drawH {
-            let tx = max(0, min(1023, Int(((pt.x - offX) / drawW) * imgW)))
-            let ty = max(0, min(699, Int(((pt.y - offY) / drawH) * imgH)))
+            let maxX = max(0, Int(imgW) - 1)
+            let maxY = max(0, Int(imgH) - 1)
+            let tx = max(0, min(maxX, Int(((pt.x - offX) / drawW) * imgW)))
+            let ty = max(0, min(maxY, Int(((pt.y - offY) / drawH) * imgH)))
             MatrixClient.shared.sendCloudBrowserInput(
                 baseURL: baseURL,
                 token: token,

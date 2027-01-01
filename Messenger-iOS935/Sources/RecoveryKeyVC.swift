@@ -551,8 +551,8 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
         case (2, 7):
             let guideTitle = isRTL ? "إشعارات الجيلبريك 24/7 والمكالمات" : "Jailbreak 24/7 & Calls Guide"
             let guideBody = isRTL
-                ? "1) الإشعارات الفورية 24/7:\nثبّت من Cydia أداة Watchdog Lite (BigBoss) أو Dissident، واختر Messenger وفعّل Foreground.\n\n2) مكالمات ماسنجر التلقائية (بدون كمبيوتر وبدون رقم):\nمن الإعدادات -> متصفح سحابي لمكالمات ماسنجر -> اختر 'إنشاء السحابة تلقائياً بضغطة واحدة' والصق توكن Hugging Face فقط! التطبيق ينشئ السحابة ويرفع الملفات ويضبط الرابط تلقائياً.\n\n3) بديل SIP المباشر: استخدم sip2sip.info مع Linphone."
-                : "1) Instant 24/7 Notifications:\nInstall Watchdog Lite from Cydia, select Messenger, and set Foreground.\n\n2) Automatic Messenger Calls (No PC):\nSettings -> Cloud Browser -> tap 'One-Tap Auto-Deploy (HF Token)' and paste a Hugging Face Write Token. The app creates and configures the Docker Space automatically."
+                ? "1) الإشعارات الفورية 24/7:\nثبّت من Cydia أداة Watchdog Lite (BigBoss) أو Dissident، واختر Messenger وفعّل Foreground.\n\n2) مكالمات ماسنجر السحابية المجانية (بدون كمبيوتر وبدون بطاقة):\nمن الإعدادات -> متصفح سحابي لمكالمات ماسنجر -> اختر 'إنشاء السحابة مجاناً على Render' والصق مفتاح Render API ورابط GitHub.\n\n3) بديل SIP المباشر (أخف وأسرع بدون سيرفر): استخدم sip2sip.info مع Linphone."
+                : "1) Instant 24/7 Notifications:\nInstall Watchdog Lite from Cydia, select Messenger, and set Foreground.\n\n2) Free Cloud Messenger Calls (No PC, No Card):\nSettings -> Cloud Browser -> tap 'Auto-Deploy on Render (Free)' and paste your Render API key + GitHub repo URL.\n\n3) Direct SIP (lightest fallback): free sip2sip.info + Linphone."
             let alert = UIAlertController(title: guideTitle, message: guideBody, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: isRTL ? "فهمت" : "Got It", style: .default, handler: nil))
             present(alert, animated: true, completion: nil)
@@ -629,6 +629,7 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                 SessionStore.shared.saveSipAccount(username: user, password: pass, domain: dom, proxy: "")
                 if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
                     appDelegate.startSipEngineIfConfigured()
+                    appDelegate.refreshCallMonitorTimer()
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     self?.tableView.reloadData()
@@ -667,6 +668,9 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
             menu.addAction(UIAlertAction(title: isRTL ? "إزالة حساب SIP" : "Disconnect SIP Account", style: .destructive) { [weak self] _ in
                 SessionStore.shared.clearSipAccount()
                 sip_engine_stop()
+                if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+                    appDelegate.refreshCallMonitorTimer()
+                }
                 self?.tableView.reloadData()
             })
         }
@@ -684,16 +688,16 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
         let existingUrl = SessionStore.shared.loadCloudBrowserURL() ?? ""
         let existingTok = SessionStore.shared.loadCloudBrowserToken()
         let desc = isRTL
-            ? "تشغيل تلقائي كامل بدون كمبيوتر! أنشئ سحابة مجانية بضغطة واحدة عبر توكن Hugging Face وسيتكفل التطبيق برفع السيرفر وحفظ الرابط وتجهيز الاتصال التلقائي."
-            : "Fully automatic setup with NO PC! Paste a free Hugging Face Write Token once and the app will create the Space, upload the call bridge, and configure everything automatically."
+            ? "تشغيل مجاني بدون كمبيوتر وبدون بطاقة بنكية عبر Render Free (512 MB RAM).\nالصق مفتاح Render API ورابط GitHub مرة واحدة وسيتم إنشاء السيرفر وتجهيز الاتصال تلقائياً."
+            : "Free cloud setup with NO PC and NO credit card via Render Free (512 MB RAM).\nPaste your Render API key and GitHub repo URL once to deploy automatically."
 
         let menu = UIAlertController(
-            title: isRTL ? "المتصفح السحابي التلقائي" : "Auto Cloud Browser",
+            title: isRTL ? "المتصفح السحابي لمكالمات ماسنجر" : "Auto Cloud Browser",
             message: desc,
             preferredStyle: .alert
         )
 
-        menu.addAction(UIAlertAction(title: isRTL ? "إنشاء السحابة تلقائياً بضغطة واحدة 🚀" : "One-Tap Auto-Deploy (HF Token) 🚀", style: .default) { [weak self] _ in
+        menu.addAction(UIAlertAction(title: isRTL ? "إنشاء السحابة مجاناً على Render 🚀" : "Auto-Deploy on Render (Free) 🚀", style: .default) { [weak self] _ in
             self?.presentAutoDeployPrompt(isRTL: isRTL)
         })
 
@@ -714,16 +718,23 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                     self?.present(res, animated: true, completion: nil)
                 }
             })
+            menu.addAction(UIAlertAction(title: isRTL ? "إزالة رابط السحابة" : "Clear Cloud URL", style: .destructive) { [weak self] _ in
+                SessionStore.shared.saveCloudBrowserURL("", token: "")
+                if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+                    appDelegate.refreshCallMonitorTimer()
+                }
+                self?.tableView.reloadData()
+            })
         }
 
         menu.addAction(UIAlertAction(title: isRTL ? "إدخال / تعديل الرابط يدوياً" : "Enter Cloud URL Manually", style: .default) { [weak self] _ in
             let form = UIAlertController(
                 title: isRTL ? "رابط المتصفح السحابي" : "Cloud Browser URL",
-                message: isRTL ? "مثال: https://user-messenger.hf.space" : "Example: https://user-messenger.hf.space",
+                message: isRTL ? "مثال: https://messenger-cloud-call.onrender.com" : "Example: https://messenger-cloud-call.onrender.com",
                 preferredStyle: .alert
             )
             form.addTextField { tf in
-                tf.placeholder = "https://name-space.hf.space"
+                tf.placeholder = "https://messenger-cloud-call.onrender.com"
                 tf.text = existingUrl
                 tf.keyboardType = .URL
                 tf.autocapitalizationType = .none
@@ -739,6 +750,9 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                 let u = form.textFields?[0].text ?? ""
                 let t = form.textFields?[1].text ?? ""
                 SessionStore.shared.saveCloudBrowserURL(u, token: t)
+                if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+                    appDelegate.refreshCallMonitorTimer()
+                }
                 self?.tableView.reloadData()
             })
             form.addAction(UIAlertAction(title: isRTL ? "إلغاء" : "Cancel", style: .cancel, handler: nil))
@@ -751,42 +765,53 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
 
     private func presentAutoDeployPrompt(isRTL: Bool) {
         let prompt = UIAlertController(
-            title: isRTL ? "النشر التلقائي على Hugging Face" : "Auto-Deploy to Hugging Face",
+            title: isRTL ? "النشر المجاني على Render" : "Auto-Deploy on Render (Free)",
             message: isRTL
-                ? "أنشئ توكن مجاني بصلاحية Write (يبدأ بـ hf_) والصقه هنا، وسيتم بناء وتشغيل السحابة تلقائياً بالكامل بدون رفع أي ملفات يدوياً."
-                : "Create a free Write token (starts with hf_) and paste it here. The app will automatically build and configure your private Cloud Browser.",
+                ? "1) احصل على مفتاح API مجاني (يبدأ بـ rnd_) بدون بطاقة بنكية.\n2) تأكد أن مجلد CloudBrowser موجود داخل مستودع GitHub.\n3) اضغط إنشاء وانتظر 3–5 دقائق لأول بناء."
+                : "1) Create a free Render API key (rnd_...) with no credit card.\n2) Ensure CloudBrowser/ is in your GitHub repo.\n3) Tap Deploy and wait ~3-5 minutes for first build.",
             preferredStyle: .alert
         )
         prompt.addTextField { tf in
-            tf.placeholder = "hf_xxxxxxxxxxxxxxxxxxxxxxxx"
+            tf.placeholder = "rnd_xxxxxxxxxxxxxxxxxxxxxxxx"
             tf.autocapitalizationType = .none
             tf.autocorrectionType = .no
             tf.isSecureTextEntry = true
         }
-        prompt.addAction(UIAlertAction(title: isRTL ? "إنشاء وتشغيل تلقائي 🚀" : "Auto-Deploy Now 🚀", style: .default) { [weak self] _ in
+        prompt.addTextField { tf in
+            tf.placeholder = "https://github.com/user/repo"
+            tf.text = "https://github.com/mee3/mee3"
+            tf.keyboardType = .URL
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        prompt.addAction(UIAlertAction(title: isRTL ? "إنشاء وتشغيل مجاناً 🚀" : "Deploy Free Now 🚀", style: .default) { [weak self] _ in
             guard let strongSelf = self else {
                 return
             }
-            let hfTok = (prompt.textFields?.first?.text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            guard !hfTok.isEmpty else {
+            let apiKey = (prompt.textFields?[0].text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+            let repoUrl = (prompt.textFields?[1].text ?? "").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+            guard !apiKey.isEmpty, !repoUrl.isEmpty else {
                 return
             }
             let progressAlert = UIAlertController(
-                title: isRTL ? "جاري النشر التلقائي..." : "Auto-Deploying...",
-                message: isRTL ? "جاري إنشاء السحابة ورفع ملفات الاتصال عبر OpenSSL 3..." : "Creating Space and uploading Cloud Browser files...",
+                title: isRTL ? "جاري النشر على Render..." : "Deploying to Render...",
+                message: isRTL ? "جاري إنشاء خدمة Docker المجانية (512 MB RAM)..." : "Creating free Docker web service on Render...",
                 preferredStyle: .alert
             )
             strongSelf.present(progressAlert, animated: true, completion: nil)
 
-            MatrixClient.shared.autoDeployHuggingFaceSpace(hfToken: hfTok) { [weak self] result in
+            MatrixClient.shared.autoDeployRenderService(apiKey: apiKey, repoUrl: repoUrl) { [weak self] result in
                 progressAlert.dismiss(animated: true) {
                     guard let innerSelf = self else {
                         return
                     }
+                    if let appDelegate = UIApplication.shared.delegate as? AppDelegate {
+                        appDelegate.refreshCallMonitorTimer()
+                    }
                     innerSelf.tableView.reloadData()
                     switch result {
                     case .success(let deployed):
-                        innerSelf.waitForSpaceReadyAndOpen(spaceUrl: deployed.spaceUrl, bridgeToken: deployed.bridgeToken, isRTL: isRTL)
+                        innerSelf.waitForSpaceReadyAndOpen(spaceUrl: deployed.serviceUrl, bridgeToken: deployed.bridgeToken, isRTL: isRTL)
                     case .failure(let err):
                         let errAlert = UIAlertController(
                             title: isRTL ? "تعذر النشر التلقائي" : "Auto-Deploy Failed",
@@ -799,8 +824,8 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                 }
             }
         })
-        prompt.addAction(UIAlertAction(title: isRTL ? "الحصول على توكن Write 🌐" : "Get Free Write Token 🌐", style: .default) { _ in
-            if let url = URL(string: "https://huggingface.co/settings/tokens/new?tokenType=write") {
+        prompt.addAction(UIAlertAction(title: isRTL ? "الحصول على مفتاح Render 🌐" : "Get Render API Key 🌐", style: .default) { _ in
+            if let url = URL(string: "https://dashboard.render.com/u/settings#api-keys") {
                 _ = UIApplication.shared.openURL(url)
             }
         })
@@ -811,10 +836,10 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
     private func waitForSpaceReadyAndOpen(spaceUrl: String, bridgeToken: String, isRTL: Bool) {
         autoDeployCancelled = false
         let waitAlert = UIAlertController(
-            title: isRTL ? "تم الرفع بنجاح ✅" : "Space Created ✅",
+            title: isRTL ? "تم الإنشاء على Render ✅" : "Render Service Created ✅",
             message: isRTL
-                ? "تم حفظ الرابط:\n\(spaceUrl)\n\nيتم الآن تشغيل الخادم السحابي لأول مرة (حوالي دقيقتين). سيتابع التطبيق الفحص التلقائي ويفتح شاشة الدخول فور الجاهزية..."
-                : "Saved URL:\n\(spaceUrl)\n\nFirst-time container startup takes ~2 minutes. Checking automatically and opening once ready...",
+                ? "تم حفظ الرابط:\n\(spaceUrl)\n\nيتم الآن بناء Docker لأول مرة (حوالي 3–5 دقائق). سيتابع التطبيق الفحص التلقائي ويفتح شاشة الدخول فور الجاهزية..."
+                : "Saved URL:\n\(spaceUrl)\n\nFirst-time Docker build takes ~3-5 minutes. Checking automatically and opening once ready...",
             preferredStyle: .alert
         )
         waitAlert.addAction(UIAlertAction(title: isRTL ? "فتح الآن بدون انتظار" : "Open Now", style: .default) { [weak self] _ in
@@ -832,7 +857,7 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
     }
 
     private func pollCloudSpaceReady(spaceUrl: String, bridgeToken: String, isRTL: Bool, attempt: Int) {
-        if autoDeployCancelled || attempt > 30 {
+        if autoDeployCancelled || attempt > 45 {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
@@ -858,7 +883,7 @@ final class SettingsVC: UITableViewController, UIImagePickerControllerDelegate, 
                     }
                 } else {
                     innerSelf.autoDeployWaitAlert?.message = isRTL
-                        ? "تم حفظ الرابط:\n\(spaceUrl)\n\nجاري تجهيز المتصفح السحابي... (فحص #\(attempt + 1))"
+                        ? "تم حفظ الرابط:\n\(spaceUrl)\n\nجاري بناء وتجهيز المتصفح السحابي... (فحص #\(attempt + 1))"
                         : "Saved URL:\n\(spaceUrl)\n\nBuilding cloud container... (check #\(attempt + 1))"
                     innerSelf.pollCloudSpaceReady(spaceUrl: spaceUrl, bridgeToken: bridgeToken, isRTL: isRTL, attempt: attempt + 1)
                 }

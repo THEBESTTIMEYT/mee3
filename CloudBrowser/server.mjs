@@ -4,10 +4,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { spawn, execFile } from 'node:child_process';
 
-const PORT = parseInt(process.env.PORT || '7860', 10);
+const PORT = parseInt(process.env.PORT || '10000', 10);
 const BRIDGE_TOKEN = (process.env.BRIDGE_TOKEN || '').trim();
-const SCREEN_W = 1024;
-const SCREEN_H = 700;
+const SCREEN_W = 800;
+const SCREEN_H = 540;
 const FIFO_PATH = '/tmp/virtmic.fifo';
 const CDP_PORT = 9222;
 
@@ -39,17 +39,12 @@ async function setupVirtualDisplayAndAudio() {
   fs.mkdirSync('/tmp/pulse', { recursive: true });
   fs.mkdirSync('/home/appuser/chrome-profile', { recursive: true });
 
-  const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x24`, '-ac', '+extension', 'GLX'], {
+  const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x16`, '-ac', '-nolisten', 'tcp'], {
     stdio: 'ignore',
     detached: false,
   });
   xvfb.on('error', (e) => console.error('Xvfb error:', e));
-  await sleep(1000);
-
-  spawn('openbox', [], {
-    env: { ...process.env, DISPLAY: ':99' },
-    stdio: 'ignore',
-  });
+  await sleep(800);
 
   try { fs.unlinkSync(FIFO_PATH); } catch {}
   await runCmd('mkfifo', [FIFO_PATH]);
@@ -76,13 +71,13 @@ async function setupVirtualDisplayAndAudio() {
   await runCmd('pactl', ['set-default-source', 'messenger_mic']);
 
   micFd = fs.openSync(FIFO_PATH, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-  const zeroFrame = Buffer.alloc(320, 0);
+  const zeroFrame = Buffer.alloc(640, 0);
   silenceTimer = setInterval(() => {
-    if (!micFd) return;
+    if (!micFd || audioClients.size === 0) return;
     if (Date.now() - lastMicWriteAt > 80) {
       try { fs.writeSync(micFd, zeroFrame); } catch {}
     }
-  }, 20);
+  }, 40);
 
   startParecLoop();
   startChromium('https://www.messenger.com');
@@ -129,6 +124,19 @@ function startChromium(initialUrl) {
     '--disable-setuid-sandbox',
     '--disable-dev-shm-usage',
     '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--renderer-process-limit=1',
+    '--disable-site-isolation-trials',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-translate',
+    '--disable-component-update',
+    '--disable-default-apps',
+    '--disable-features=TranslateUI,MediaRouter,OptimizationHints',
+    '--js-flags=--max-old-space-size=224',
+    '--disk-cache-size=16777216',
+    '--media-cache-size=8388608',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-infobars',
@@ -550,44 +558,34 @@ async function clickAcrossAllTabs(matchTerms, closePopupAfter = false) {
   return anyClicked;
 }
 
-function captureScreenJpeg() {
-  return new Promise((resolve) => {
-    const now = Date.now();
-    if (lastJpeg && now - lastJpegAt < 110) {
-      resolve(lastJpeg);
-      return;
-    }
-    if (captureInFlight) {
-      resolve(lastJpeg);
-      return;
-    }
-    captureInFlight = true;
-    const ff = spawn('ffmpeg', [
-      '-loglevel', 'error',
-      '-f', 'x11grab',
-      '-video_size', `${SCREEN_W}x${SCREEN_H}`,
-      '-i', ':99.0',
-      '-vframes', '1',
-      '-q:v', '6',
-      '-f', 'image2',
-      '-vcodec', 'mjpeg',
-      'pipe:1',
-    ]);
-    const chunks = [];
-    ff.stdout.on('data', (d) => chunks.push(d));
-    ff.on('close', () => {
-      captureInFlight = false;
-      if (chunks.length > 0) {
-        lastJpeg = Buffer.concat(chunks);
-        lastJpegAt = Date.now();
-      }
-      resolve(lastJpeg);
+async function captureScreenJpeg() {
+  const now = Date.now();
+  if (lastJpeg && now - lastJpegAt < 250) {
+    return lastJpeg;
+  }
+  if (captureInFlight) {
+    return lastJpeg;
+  }
+  captureInFlight = true;
+  try {
+    const tabs = await listCdpTabs();
+    const tab = pickBestTab(tabs, true);
+    if (!tab) return lastJpeg;
+    const res = await cdpSendToTab(tab, 'Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 45,
+      fromSurface: true,
     });
-    ff.on('error', () => {
-      captureInFlight = false;
-      resolve(lastJpeg);
-    });
-  });
+    if (res && res.data) {
+      lastJpeg = Buffer.from(res.data, 'base64');
+      lastJpegAt = Date.now();
+    }
+  } catch {
+    // Return previous cached frame if CDP is busy
+  } finally {
+    captureInFlight = false;
+  }
+  return lastJpeg;
 }
 
 function checkToken(reqUrl, headers) {

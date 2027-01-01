@@ -20,6 +20,8 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     private var isBackfillingMetadata = false
     private var lastRoomsSignature = ""
     private var selectedRoomId: String?
+    private var cachedPinnedIds = Set<String>()
+    private var cachedIsRTLPref = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -204,7 +206,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     private func startPolling() {
         syncTimer?.invalidate()
         syncTimer = Timer.scheduledTimer(
-            timeInterval: 5.0,
+            timeInterval: 8.0,
             target: self,
             selector: #selector(handlePollTick),
             userInfo: nil,
@@ -324,8 +326,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         openRoom(firstRoom)
     }
 
-    private func buildRoomsSignature(_ rooms: [MatrixRoom]) -> String {
-        let pinned = SessionStore.shared.loadPinnedRoomIds()
+    private func buildRoomsSignature(_ rooms: [MatrixRoom], pinned: Set<String>) -> String {
         var parts = [String]()
         for r in rooms.prefix(25) {
             let p = pinned.contains(r.roomId) ? "1" : "0"
@@ -335,6 +336,8 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
     }
 
     private func applyFilter(query: String, forceReload: Bool = false) {
+        cachedPinnedIds = Set(SessionStore.shared.loadPinnedRoomIds())
+        cachedIsRTLPref = SessionStore.shared.isRTLPreferred()
         let trimmed = query.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).lowercased()
         if trimmed.isEmpty {
             filteredRooms = allRooms
@@ -345,7 +348,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
             }
         }
         emptyLabel.isHidden = !filteredRooms.isEmpty
-        let sig = buildRoomsSignature(filteredRooms)
+        let sig = buildRoomsSignature(filteredRooms, pinned: cachedPinnedIds)
         if forceReload || sig != lastRoomsSignature {
             lastRoomsSignature = sig
             tableView.reloadData()
@@ -360,7 +363,7 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
 
     private func openRoom(_ room: MatrixRoom) {
         selectedRoomId = room.roomId
-        lastRoomsSignature = buildRoomsSignature(filteredRooms)
+        lastRoomsSignature = buildRoomsSignature(filteredRooms, pinned: cachedPinnedIds)
         tableView.reloadData()
 
         let timelineVC = RoomTimelineVC(room: room)
@@ -480,7 +483,8 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
         }
         let room = filteredRooms[indexPath.row]
         let isSelected = (selectedRoomId == room.roomId)
-        cell.configure(with: room, isSelected: isSelected)
+        let isPinned = cachedPinnedIds.contains(room.roomId)
+        cell.configure(with: room, isSelected: isSelected, isPinned: isPinned, isRTLPref: cachedIsRTLPref)
         return cell
     }
 
@@ -507,6 +511,8 @@ final class RoomListVC: UIViewController, UITableViewDataSource, UITableViewDele
 }
 
 private final class RoomTableCell: UITableViewCell {
+    private static let previewFontRegular = UIFont.systemFont(ofSize: 13.5, weight: .regular)
+    private static let previewFontBold = UIFont.systemFont(ofSize: 13.5, weight: .semibold)
     private let avatarView = UIView()
     private let avatarImageView = UIImageView()
     private let initialsLabel = UILabel()
@@ -604,8 +610,7 @@ private final class RoomTableCell: UITableViewCell {
         ])
     }
 
-    func configure(with room: MatrixRoom, isSelected: Bool = false) {
-        let isPinned = SessionStore.shared.isRoomPinned(room.roomId)
+    func configure(with room: MatrixRoom, isSelected: Bool = false, isPinned: Bool = false, isRTLPref: Bool = false) {
         if isSelected {
             backgroundColor = Theme.pinnedHighlight
         } else if isPinned {
@@ -617,7 +622,7 @@ private final class RoomTableCell: UITableViewCell {
         nameLabel.textColor = Theme.textPrimary
         timeLabel.textColor = Theme.textSecondary
         previewLabel.textColor = room.unreadCount > 0 ? Theme.textPrimary : Theme.textSecondary
-        previewLabel.font = UIFont.systemFont(ofSize: 13.5, weight: room.unreadCount > 0 ? .semibold : .regular)
+        previewLabel.font = room.unreadCount > 0 ? RoomTableCell.previewFontBold : RoomTableCell.previewFontRegular
         unreadBadge.backgroundColor = Theme.messengerBlue
 
         avatarView.backgroundColor = Theme.avatarColor(for: room.roomId)
@@ -638,7 +643,6 @@ private final class RoomTableCell: UITableViewCell {
             }
         }
 
-        let isRTLPref = SessionStore.shared.isRTLPreferred()
         nameLabel.text = isPinned ? "📌 \(room.displayName)" : room.displayName
 
         var preview = room.lastMessagePreview
