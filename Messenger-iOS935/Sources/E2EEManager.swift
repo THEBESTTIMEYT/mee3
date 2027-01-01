@@ -161,6 +161,14 @@ final class E2EEManager {
         ]
     }
 
+    private func resetOutboundSessionsLocked() {
+        for (_, sess) in outboundSessions {
+            olm_bridge_outbound_group_free(sess)
+        }
+        outboundSessions.removeAll()
+        sharedDevicesByRoom.removeAll()
+    }
+
     // MARK: - Device Identity & One-Time Key Upload
     func uploadKeysIfNeeded(
         forceOneTimeKeys: Bool,
@@ -169,7 +177,7 @@ final class E2EEManager {
     ) {
         lock.lock()
         guard let session = activeSession,
-              let acct = accountHandle,
+              let _ = accountHandle,
               !identityCurve25519.isEmpty,
               !identityEd25519.isEmpty else {
             lock.unlock()
@@ -182,8 +190,8 @@ final class E2EEManager {
         let alreadyUploaded = defaults.bool(forKey: uploadedKeysFlag) && savedTag == identityTag
         let needDeviceKeys = !alreadyUploaded || forceDeviceKeys
         let needOTKs = needDeviceKeys || forceOneTimeKeys
-        var payload = [String: Any]()
 
+        var deviceOnlyPayload: [String: Any]? = nil
         if needDeviceKeys {
             var deviceKeys = unsignedDeviceKeysLocked(session: session)
             let canonical = CanonicalJSON.stringify(deviceKeys)
@@ -193,84 +201,155 @@ final class E2EEManager {
                         "ed25519:\(session.deviceId)": sig
                     ]
                 ]
-                payload["device_keys"] = deviceKeys
+                deviceOnlyPayload = ["device_keys": deviceKeys]
             }
-        }
-
-        if needOTKs {
-            olm_bridge_account_generate_otks(acct, 25)
-            if let otkCStr = olm_bridge_account_one_time_keys(acct) {
-                let otkJSON = String(cString: otkCStr)
-                olm_bridge_free_string(otkCStr)
-                if let parsed = SafeJSON.parseObject(otkJSON),
-                   let curveMap = parsed["curve25519"] as? [String: String] {
-                    var signedOTKs = [String: Any]()
-                    for (keyId, keyVal) in curveMap {
-                        var entry: [String: Any] = ["key": keyVal]
-                        let canonicalEntry = CanonicalJSON.stringify(entry)
-                        if let sig = signWithAccountLocked(canonicalEntry) {
-                            entry["signatures"] = [
-                                session.userId: [
-                                    "ed25519:\(session.deviceId)": sig
-                                ]
-                            ]
-                            signedOTKs["signed_curve25519:\(keyId)"] = entry
-                        }
-                    }
-                    if !signedOTKs.isEmpty {
-                        payload["one_time_keys"] = signedOTKs
-                    }
-                }
-            }
-            persistAccountLocked()
         }
         lock.unlock()
 
-        if payload.isEmpty {
-            if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
-               !savedRecovery.isEmpty,
-               defaults.string(forKey: crossSignedIdentityKey) != identityTag {
-                crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
-                    completion?(.success(()))
-                }
-            } else {
-                completion?(.success(()))
-            }
-            return
-        }
-
-        MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: payload) { [weak self] result in
+        let finalizeAfterUploads: () -> Void = { [weak self] in
             guard let strongSelf = self else {
                 completion?(.failure(.notAuthenticated))
                 return
             }
+            if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
+               !savedRecovery.isEmpty,
+               strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != identityTag {
+                strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { csRes in
+                    switch csRes {
+                    case .failure(let csErr):
+                        completion?(.failure(csErr))
+                    case .success:
+                        completion?(.success(()))
+                    }
+                }
+            } else {
+                if strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) == identityTag {
+                    strongSelf.setTrustStatus("cross_signed")
+                }
+                completion?(.success(()))
+            }
+        }
+
+        let uploadOTKsIfNeeded: () -> Void = { [weak self] in
+            guard let strongSelf = self else {
+                completion?(.failure(.notAuthenticated))
+                return
+            }
+            if !needOTKs {
+                finalizeAfterUploads()
+                return
+            }
+            strongSelf.uploadOneTimeKeysWithRetry(attemptsRemaining: 2) { otkRes in
+                // Even if OTK replenishment hits a transient collision, device_keys is already published.
+                if case .failure(let err) = otkRes, strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != identityTag {
+                    strongSelf.setTrustStatus("otk_warn: \(err.readableMessage)")
+                }
+                finalizeAfterUploads()
+            }
+        }
+
+        if let devPayload = deviceOnlyPayload {
+            MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: devPayload) { [weak self] result in
+                guard let strongSelf = self else {
+                    completion?(.failure(.notAuthenticated))
+                    return
+                }
+                switch result {
+                case .failure(let err):
+                    strongSelf.setTrustStatus("key_upload_err: \(err.readableMessage)")
+                    completion?(.failure(err))
+                case .success:
+                    strongSelf.lock.lock()
+                    strongSelf.defaults.set(true, forKey: strongSelf.uploadedKeysFlag)
+                    strongSelf.defaults.set(identityTag, forKey: strongSelf.uploadedKeysIdentityKey)
+                    strongSelf.defaults.synchronize()
+                    strongSelf.lastTrustStatus = "keys_uploaded"
+                    strongSelf.resetOutboundSessionsLocked()
+                    strongSelf.lock.unlock()
+                    uploadOTKsIfNeeded()
+                }
+            }
+        } else {
+            uploadOTKsIfNeeded()
+        }
+    }
+
+    private func buildSignedOneTimeKeysLocked(session: MatrixSession, count: Int32) -> [String: Any] {
+        guard let acct = accountHandle else {
+            return [:]
+        }
+        olm_bridge_account_generate_otks(acct, count)
+        var signedOTKs = [String: Any]()
+        if let otkCStr = olm_bridge_account_one_time_keys(acct) {
+            let otkJSON = String(cString: otkCStr)
+            olm_bridge_free_string(otkCStr)
+            if let parsed = SafeJSON.parseObject(otkJSON),
+               let curveMap = parsed["curve25519"] as? [String: String] {
+                for (keyId, keyVal) in curveMap {
+                    var entry: [String: Any] = ["key": keyVal]
+                    let canonicalEntry = CanonicalJSON.stringify(entry)
+                    if let sig = signWithAccountLocked(canonicalEntry) {
+                        entry["signatures"] = [
+                            session.userId: [
+                                "ed25519:\(session.deviceId)": sig
+                            ]
+                        ]
+                        signedOTKs["signed_curve25519:\(keyId)"] = entry
+                    }
+                }
+            }
+        }
+        persistAccountLocked()
+        return signedOTKs
+    }
+
+    private func uploadOneTimeKeysWithRetry(
+        attemptsRemaining: Int,
+        completion: @escaping (Result<Void, MatrixClientError>) -> Void
+    ) {
+        lock.lock()
+        guard let session = activeSession, let acct = accountHandle else {
+            lock.unlock()
+            completion(.failure(.notAuthenticated))
+            return
+        }
+        let signedOTKs = buildSignedOneTimeKeysLocked(session: session, count: 25)
+        lock.unlock()
+
+        if signedOTKs.isEmpty {
+            completion(.success(()))
+            return
+        }
+
+        MatrixClient.shared.uploadDeviceAndOneTimeKeys(payload: ["one_time_keys": signedOTKs]) { [weak self] result in
+            guard let strongSelf = self else {
+                completion(.failure(.notAuthenticated))
+                return
+            }
             switch result {
-            case .failure(let err):
-                strongSelf.setTrustStatus("key_upload_err: \(err.readableMessage)")
-                completion?(.failure(err))
             case .success:
                 strongSelf.lock.lock()
-                if needOTKs, let activeAcct = strongSelf.accountHandle {
+                if let activeAcct = strongSelf.accountHandle {
                     olm_bridge_account_mark_keys_published(activeAcct)
                     strongSelf.persistAccountLocked()
                 }
-                strongSelf.defaults.set(true, forKey: strongSelf.uploadedKeysFlag)
-                strongSelf.defaults.set(identityTag, forKey: strongSelf.uploadedKeysIdentityKey)
-                strongSelf.defaults.synchronize()
-                strongSelf.lastTrustStatus = "keys_uploaded"
                 strongSelf.lock.unlock()
-
-                if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
-                   !savedRecovery.isEmpty,
-                   strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != identityTag {
-                    strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
-                        completion?(.success(()))
+                completion(.success(()))
+            case .failure(let err):
+                // If an old install already published low OTK key IDs (e.g. AAAAAQ) for this device_id,
+                // advance past them and retry once with higher key IDs.
+                if attemptsRemaining > 1 {
+                    strongSelf.lock.lock()
+                    if let activeAcct = strongSelf.accountHandle {
+                        olm_bridge_account_generate_otks(activeAcct, 50)
+                        olm_bridge_account_mark_keys_published(activeAcct)
+                        strongSelf.persistAccountLocked()
                     }
+                    strongSelf.lock.unlock()
+                    strongSelf.uploadOneTimeKeysWithRetry(attemptsRemaining: attemptsRemaining - 1, completion: completion)
                 } else {
-                    if strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) == identityTag {
-                        strongSelf.setTrustStatus("cross_signed")
-                    }
-                    completion?(.success(()))
+                    _ = acct
+                    completion(.failure(err))
                 }
             }
         }
@@ -305,6 +384,7 @@ final class E2EEManager {
             }
         }
         if decodeOK != 1 {
+            setTrustStatus("cs_bad_4s")
             completion(.failure(.crypto(message: "Invalid Base58 Recovery Key.")))
             return
         }
@@ -357,7 +437,7 @@ final class E2EEManager {
 
                 guard let selfSigningSeedB64 = decryptedSeed, !selfSigningSeedB64.isEmpty else {
                     strongSelf.setTrustStatus("cs_decrypt_fail")
-                    completion(.success(false))
+                    completion(.failure(.crypto(message: "Could not decrypt m.cross_signing.self_signing with saved 4S key.")))
                     return
                 }
 
@@ -380,7 +460,8 @@ final class E2EEManager {
                     if let s = crossSigPtr {
                         crypto_4s_free_string(s)
                     }
-                    completion(.failure(.crypto(message: "Failed to sign device with self-signing key.")))
+                    strongSelf.setTrustStatus("cs_sign_fail")
+                    completion(.failure(.crypto(message: "Failed to sign device with self-signing key (invalid Ed25519 seed).")))
                     return
                 }
                 let crossSig = String(cString: validCrossSigPtr)
@@ -410,6 +491,7 @@ final class E2EEManager {
                         strongSelf.defaults.set(identityTag, forKey: strongSelf.crossSignedIdentityKey)
                         strongSelf.defaults.synchronize()
                         strongSelf.lastTrustStatus = "cross_signed"
+                        strongSelf.resetOutboundSessionsLocked()
                         strongSelf.lock.unlock()
                         completion(.success(true))
                     }
@@ -725,7 +807,8 @@ final class E2EEManager {
     func prepareAndEncryptMessage(
         roomId: String,
         body: String,
-        allowDeviceRepair: Bool = true,
+        canUploadDevice: Bool = true,
+        canCrossSign: Bool = true,
         completion: @escaping (Result<[String: Any], MatrixClientError>) -> Void
     ) {
         guard let session = activeSession else {
@@ -755,6 +838,7 @@ final class E2EEManager {
             defaults.synchronize()
         }
         let myIdentityCurve = identityCurve25519
+        let myIdentityEd = identityEd25519
         let myIdentityTag = currentIdentityTagLocked(session)
         lock.unlock()
 
@@ -781,46 +865,86 @@ final class E2EEManager {
             }
             let targetUsers = Array(targetUserSet)
 
-            MatrixClient.shared.queryDeviceKeys(userIds: targetUsers) { queryResult in
+            MatrixClient.shared.queryDeviceKeysWithTrust(userIds: targetUsers) { queryResult in
                 switch queryResult {
                 case .failure(let err):
                     completion(.failure(err))
-                case .success(let devices):
-                    // Verify our own device keys are actually published on the homeserver (avoids Beeper "device info not found").
-                    let myDevicePublished = devices.contains { dev in
-                        return dev.userId == session.userId &&
-                            dev.deviceId == session.deviceId &&
-                            dev.curve25519Key == myIdentityCurve
+                case .success(let trustRes):
+                    let devices = trustRes.devices
+                    let myServerDev = devices.first { dev in
+                        return dev.userId == session.userId && dev.deviceId == session.deviceId
                     }
-                    if allowDeviceRepair && !myDevicePublished {
-                        strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: true, forceDeviceKeys: true) { uploadRes in
-                            switch uploadRes {
-                            case .failure(let uploadErr):
-                                completion(.failure(.crypto(message: "Device keys upload failed: \(uploadErr.readableMessage)")))
-                            case .success:
-                                strongSelf.prepareAndEncryptMessage(
-                                    roomId: roomId,
-                                    body: body,
-                                    allowDeviceRepair: false,
-                                    completion: completion
-                                )
+                    let myDeviceMatches = (myServerDev?.curve25519Key == myIdentityCurve &&
+                                           myServerDev?.ed25519Key == myIdentityEd)
+
+                    if !myDeviceMatches {
+                        if canUploadDevice {
+                            strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: true, forceDeviceKeys: true) { uploadRes in
+                                switch uploadRes {
+                                case .failure(let uploadErr):
+                                    completion(.failure(.crypto(message: "Device keys upload failed: \(uploadErr.readableMessage)")))
+                                case .success:
+                                    strongSelf.prepareAndEncryptMessage(
+                                        roomId: roomId,
+                                        body: body,
+                                        canUploadDevice: false,
+                                        canCrossSign: canCrossSign,
+                                        completion: completion
+                                    )
+                                }
+                            }
+                        } else {
+                            let mismatchNote = (myServerDev != nil) ? "key_mismatch" : "missing"
+                            strongSelf.setTrustStatus("srv_\(mismatchNote)")
+                            completion(.failure(.crypto(message: "Device \(session.deviceId) keys are \(mismatchNote) on server. Make sure no other client shares this syt_ token.")))
+                        }
+                        return
+                    }
+
+                    // Verify on-server cross-signing signature against the user's self_signing_keys.
+                    let serverSigs = trustRes.signatureKeysByDevice["\(session.userId)|\(session.deviceId)"] ?? []
+                    let hasServerCrossSig = trustRes.selfSigningKeyIds.isEmpty ||
+                        trustRes.selfSigningKeyIds.contains { ssKeyId in
+                            return serverSigs.contains(ssKeyId)
+                        }
+
+                    if !hasServerCrossSig {
+                        if !canCrossSign {
+                            completion(.failure(.crypto(message: "Server did not accept cross-signing signature (\(strongSelf.deviceTrustSummary())).")))
+                            return
+                        }
+                        guard let savedRecovery = SessionStore.shared.loadRecoveryKey(), !savedRecovery.isEmpty else {
+                            strongSelf.setTrustStatus("no_4s_key")
+                            completion(.failure(.crypto(message: "Import your 4S Recovery Key (EsTD...) first so Beeper trusts this device.")))
+                            return
+                        }
+                        strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { csRes in
+                            switch csRes {
+                            case .failure(let csErr):
+                                completion(.failure(csErr))
+                            case .success(let signedOK):
+                                if signedOK {
+                                    strongSelf.prepareAndEncryptMessage(
+                                        roomId: roomId,
+                                        body: body,
+                                        canUploadDevice: false,
+                                        canCrossSign: false,
+                                        completion: completion
+                                    )
+                                } else {
+                                    completion(.failure(.crypto(message: "m.cross_signing.self_signing secret unavailable (\(strongSelf.deviceTrustSummary())).")))
+                                }
                             }
                         }
                         return
                     }
-                    if allowDeviceRepair,
-                       strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) != myIdentityTag,
-                       let savedRecovery = SessionStore.shared.loadRecoveryKey(),
-                       !savedRecovery.isEmpty {
-                        strongSelf.crossSignCurrentDevice(recoveryKeyInput: savedRecovery) { _ in
-                            strongSelf.prepareAndEncryptMessage(
-                                roomId: roomId,
-                                body: body,
-                                allowDeviceRepair: false,
-                                completion: completion
-                            )
-                        }
-                        return
+
+                    if !trustRes.selfSigningKeyIds.isEmpty {
+                        strongSelf.lock.lock()
+                        strongSelf.defaults.set(myIdentityTag, forKey: strongSelf.crossSignedIdentityKey)
+                        strongSelf.defaults.synchronize()
+                        strongSelf.lastTrustStatus = "cross_signed"
+                        strongSelf.lock.unlock()
                     }
 
                     // Determine which recipient devices have not yet received this Megolm session key.

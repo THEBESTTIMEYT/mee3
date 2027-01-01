@@ -72,6 +72,12 @@ struct DeviceKeyInfo {
     let ed25519Key: String
 }
 
+struct DeviceQueryTrustResult {
+    let devices: [DeviceKeyInfo]
+    let selfSigningKeyIds: [String]
+    let signatureKeysByDevice: [String: [String]]
+}
+
 struct SyncBatchResult {
     let nextBatch: String
     let roomsUpdated: [MatrixRoom]

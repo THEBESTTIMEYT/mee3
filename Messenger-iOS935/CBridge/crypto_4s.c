@@ -473,7 +473,10 @@ char *crypto_4s_ed25519_sign_b64(
 
     uint8_t *seed_raw = NULL;
     size_t seed_len = 0;
-    if (!b64_decode_raw(seed_b64, &seed_raw, &seed_len) || seed_len != 32) {
+    if (!b64_decode_raw(seed_b64, &seed_raw, &seed_len) || (seed_len != 32 && seed_len != 64)) {
+        if (seed_raw) {
+            OPENSSL_cleanse(seed_raw, seed_len);
+        }
         free(seed_raw);
         return NULL;
     }

@@ -1130,7 +1130,7 @@ final class MatrixClient {
         }
     }
 
-    func queryDeviceKeys(userIds: [String], completion: @escaping (Result<[DeviceKeyInfo], MatrixClientError>) -> Void) {
+    func queryDeviceKeysWithTrust(userIds: [String], completion: @escaping (Result<DeviceQueryTrustResult, MatrixClientError>) -> Void) {
         var deviceKeysReq = [String: Any]()
         for uid in userIds {
             deviceKeysReq[uid] = [String]()
@@ -1143,12 +1143,14 @@ final class MatrixClient {
             completion(.failure(.invalidJSON))
             return
         }
+        let myUserId = self.session?.userId ?? ""
         performRequest(method: "POST", path: "/_matrix/client/v3/keys/query", bodyJSON: body, timeoutSeconds: 30) { result in
             switch result {
             case .failure(let err):
                 completion(.failure(err))
             case .success(let json):
                 var devices = [DeviceKeyInfo]()
+                var sigKeysByDevice = [String: [String]]()
                 let userMap = (json["device_keys"] as? [String: Any]) ?? [:]
                 for (uid, rawDevices) in userMap {
                     guard let devDict = rawDevices as? [String: Any] else {
@@ -1168,10 +1170,38 @@ final class MatrixClient {
                                 curve25519Key: cKey,
                                 ed25519Key: eKey
                             ))
+                            if let sigsAll = info["signatures"] as? [String: Any],
+                               let userSigs = sigsAll[uid] as? [String: Any] {
+                                sigKeysByDevice["\(uid)|\(did)"] = Array(userSigs.keys)
+                            }
                         }
                     }
                 }
-                completion(.success(devices))
+
+                var selfSigningKeyIds = [String]()
+                if !myUserId.isEmpty,
+                   let ssAll = json["self_signing_keys"] as? [String: Any],
+                   let mySS = ssAll[myUserId] as? [String: Any],
+                   let ssKeys = mySS["keys"] as? [String: Any] {
+                    selfSigningKeyIds = Array(ssKeys.keys)
+                }
+
+                completion(.success(DeviceQueryTrustResult(
+                    devices: devices,
+                    selfSigningKeyIds: selfSigningKeyIds,
+                    signatureKeysByDevice: sigKeysByDevice
+                )))
+            }
+        }
+    }
+
+    func queryDeviceKeys(userIds: [String], completion: @escaping (Result<[DeviceKeyInfo], MatrixClientError>) -> Void) {
+        queryDeviceKeysWithTrust(userIds: userIds) { result in
+            switch result {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let trustRes):
+                completion(.success(trustRes.devices))
             }
         }
     }
