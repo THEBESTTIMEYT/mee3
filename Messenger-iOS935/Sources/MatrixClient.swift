@@ -249,6 +249,160 @@ final class MatrixClient {
         }
     }
 
+    // MARK: - Beeper Email + Verification Code (Separate Device Session via org.matrix.login.jwt)
+    func requestBeeperEmailCode(
+        email: String,
+        completion: @escaping (Result<String, MatrixClientError>) -> Void
+    ) {
+        let trimmedEmail = email.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, trimmedEmail.contains("@") else {
+            completion(.failure(.apiError(code: "INVALID_EMAIL", message: "Please enter a valid Beeper email address.")))
+            return
+        }
+
+        let beeperAPI = "https://api.beeper.com"
+        let beeperAuth = "BEEPER-PRIVATE-API-PLEASE-DONT-USE"
+
+        performRequest(
+            homeserver: beeperAPI,
+            method: "POST",
+            path: "/user/login",
+            bodyJSON: "{}",
+            accessTokenOverride: beeperAuth
+        ) { [weak self] startResult in
+            guard let strongSelf = self else {
+                return
+            }
+            switch startResult {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let startJSON):
+                guard let requestId = startJSON["request"] as? String, !requestId.isEmpty else {
+                    completion(.failure(.apiError(code: "BEEPER_LOGIN", message: "Missing login request ID from api.beeper.com.")))
+                    return
+                }
+                let emailPayload: [String: Any] = [
+                    "request": requestId,
+                    "email": trimmedEmail
+                ]
+                guard let emailBody = SafeJSON.encode(emailPayload) else {
+                    completion(.failure(.invalidJSON))
+                    return
+                }
+                strongSelf.performRequest(
+                    homeserver: beeperAPI,
+                    method: "POST",
+                    path: "/user/login/email",
+                    bodyJSON: emailBody,
+                    accessTokenOverride: beeperAuth
+                ) { emailResult in
+                    switch emailResult {
+                    case .failure(let err):
+                        completion(.failure(err))
+                    case .success:
+                        completion(.success(requestId))
+                    }
+                }
+            }
+        }
+    }
+
+    func completeBeeperEmailLogin(
+        homeserver: String,
+        requestId: String,
+        code: String,
+        completion: @escaping (Result<MatrixSession, MatrixClientError>) -> Void
+    ) {
+        let trimmedCode = code.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        guard !trimmedCode.isEmpty else {
+            completion(.failure(.apiError(code: "MISSING_CODE", message: "Enter the verification code sent to your email.")))
+            return
+        }
+
+        let normalizedHS = SafeURL.normalizeHomeserver(homeserver)
+        let beeperAPI = "https://api.beeper.com"
+        let beeperAuth = "BEEPER-PRIVATE-API-PLEASE-DONT-USE"
+
+        let verifyPayload: [String: Any] = [
+            "request": requestId,
+            "response": trimmedCode
+        ]
+        guard let verifyBody = SafeJSON.encode(verifyPayload) else {
+            completion(.failure(.invalidJSON))
+            return
+        }
+
+        performRequest(
+            homeserver: beeperAPI,
+            method: "POST",
+            path: "/user/login/response",
+            bodyJSON: verifyBody,
+            accessTokenOverride: beeperAuth
+        ) { [weak self] respResult in
+            guard let strongSelf = self else {
+                return
+            }
+            switch respResult {
+            case .failure(let err):
+                completion(.failure(err))
+            case .success(let json):
+                if let matrixObj = json["matrix"] as? [String: Any],
+                   let directToken = matrixObj["accessToken"] as? String,
+                   !directToken.isEmpty {
+                    strongSelf.loginWithAccessToken(homeserver: normalizedHS, accessToken: directToken, completion: completion)
+                    return
+                }
+
+                let jwtToken = (json["token"] as? String)
+                    ?? (json["login_token"] as? String)
+                    ?? (json["jwt"] as? String)
+                guard let validJWT = jwtToken, !validJWT.isEmpty else {
+                    completion(.failure(.apiError(code: "BEEPER_LOGIN", message: "Beeper verification succeeded but no login token was returned.")))
+                    return
+                }
+
+                let jwtLoginPayload: [String: Any] = [
+                    "type": "org.matrix.login.jwt",
+                    "token": validJWT,
+                    "initial_device_display_name": "Messenger iOS 9.3.5"
+                ]
+                guard let matrixBody = SafeJSON.encode(jwtLoginPayload) else {
+                    completion(.failure(.invalidJSON))
+                    return
+                }
+
+                strongSelf.performRequest(
+                    homeserver: normalizedHS,
+                    method: "POST",
+                    path: "/_matrix/client/v3/login",
+                    bodyJSON: matrixBody,
+                    accessTokenOverride: ""
+                ) { matrixResult in
+                    switch matrixResult {
+                    case .failure(let err):
+                        completion(.failure(err))
+                    case .success(let loginJSON):
+                        guard let userId = loginJSON["user_id"] as? String,
+                              let accessToken = loginJSON["access_token"] as? String else {
+                            completion(.failure(.apiError(code: "M_LOGIN_FAILED", message: "Missing user_id or access_token from JWT login.")))
+                            return
+                        }
+                        let deviceId = (loginJSON["device_id"] as? String) ?? "MESSENGER_IOS9_\(Int64(Date().timeIntervalSince1970))"
+                        let newSession = MatrixSession(
+                            homeserver: normalizedHS,
+                            userId: userId,
+                            deviceId: deviceId,
+                            accessToken: accessToken
+                        )
+                        strongSelf.configure(with: newSession)
+                        E2EEManager.shared.bootstrap(for: newSession)
+                        completion(.success(newSession))
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Sync Loop
     func sync(
         timeoutMs: Int = 10000,
