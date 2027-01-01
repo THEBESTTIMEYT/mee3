@@ -99,9 +99,10 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
 
         encryptionLabel.translatesAutoresizingMaskIntoConstraints = false
         encryptionLabel.font = UIFont.systemFont(ofSize: 11.0)
+        encryptionLabel.numberOfLines = 2
         encryptionLabel.textColor = room.isEncrypted ? Theme.success : Theme.textSecondary
         encryptionLabel.text = room.isEncrypted
-            ? "End-to-end encrypted (Megolm v1 · outbound enabled)"
+            ? E2EEManager.shared.deviceTrustSummary()
             : "Unencrypted Matrix room"
         composerBar.addSubview(encryptionLabel)
 
@@ -182,7 +183,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
                 strongSelf.title = validRoom.displayName
                 strongSelf.encryptionLabel.textColor = validRoom.isEncrypted ? Theme.success : Theme.textSecondary
                 strongSelf.encryptionLabel.text = validRoom.isEncrypted
-                    ? "End-to-end encrypted (Megolm v1 · outbound enabled)"
+                    ? E2EEManager.shared.deviceTrustSummary()
                     : "Unencrypted Matrix room"
             }
         }
@@ -205,17 +206,33 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
     @objc private func refreshFromCache() {
         if let updated = MatrixClient.shared.room(for: room.roomId) {
             let oldCount = room.messages.count
-            // Preserve in-flight local optimistic bubbles that haven't arrived via sync yet.
-            let pendingLocal = room.messages.filter { $0.eventId.hasPrefix("local_") && $0.sendState != .sent }
+            // Preserve local optimistic bubbles until their server eventId arrives in the cache.
+            let localOnly = room.messages.filter { msg in
+                return msg.eventId.hasPrefix("local_")
+            }
             room = updated
-            if !pendingLocal.isEmpty {
-                for localMsg in pendingLocal {
-                    if !room.messages.contains(where: { $0.body == localMsg.body && $0.isOutgoing }) {
+            if !localOnly.isEmpty {
+                for localMsg in localOnly {
+                    let alreadyPresent = room.messages.contains { existing in
+                        return existing.eventId == localMsg.eventId ||
+                            (existing.isOutgoing && existing.body == localMsg.body && abs(existing.timestampMs - localMsg.timestampMs) < 30000)
+                    }
+                    if !alreadyPresent {
                         room.messages.append(localMsg)
                     }
                 }
+                room.messages.sort { lhs, rhs in
+                    return lhs.timestampMs < rhs.timestampMs
+                }
             }
             title = room.displayName
+            if room.isEncrypted {
+                let summary = E2EEManager.shared.deviceTrustSummary()
+                if !(encryptionLabel.text?.hasPrefix("Encrypting") ?? false) {
+                    encryptionLabel.text = summary
+                    encryptionLabel.textColor = summary.contains("err") || summary.contains("fail") ? Theme.warning : Theme.success
+                }
+            }
             tableView.reloadData()
             if room.messages.count > oldCount {
                 scrollToBottom(animated: true)
@@ -256,6 +273,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
             rawEvent: nil
         )
         room.messages.append(optimistic)
+        MatrixClient.shared.appendLocalMessage(optimistic)
         tableView.reloadData()
         scrollToBottom(animated: true)
 
@@ -275,10 +293,11 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
             case .success(let eventId):
                 strongSelf.markLocalMessage(tempId: tempId, state: .sent, realEventId: eventId)
                 MatrixClient.shared.updateLocalMessageEventId(roomId: strongSelf.room.roomId, localTempId: tempId, realEventId: eventId, state: .sent)
-                strongSelf.encryptionLabel.textColor = strongSelf.room.isEncrypted ? Theme.success : Theme.textSecondary
-                strongSelf.encryptionLabel.text = strongSelf.room.isEncrypted
-                    ? "End-to-end encrypted (Megolm v1 · outbound enabled)"
-                    : "Unencrypted Matrix room"
+                let summary = E2EEManager.shared.deviceTrustSummary()
+                strongSelf.encryptionLabel.textColor = strongSelf.room.isEncrypted
+                    ? ((summary.contains("err") || summary.contains("fail")) ? Theme.warning : Theme.success)
+                    : Theme.textSecondary
+                strongSelf.encryptionLabel.text = strongSelf.room.isEncrypted ? summary : "Unencrypted Matrix room"
             case .failure(let err):
                 strongSelf.markLocalMessage(tempId: tempId, state: .failed, realEventId: nil)
                 strongSelf.encryptionLabel.textColor = Theme.danger

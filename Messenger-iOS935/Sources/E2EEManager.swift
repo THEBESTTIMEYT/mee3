@@ -30,8 +30,24 @@ final class E2EEManager {
     private var olmSessionsByCurve: [String: UnsafeMutableRawPointer] = [:]
 
     private let lock = NSLock()
+    private var lastTrustStatus: String = "init"
 
     private init() {}
+
+    func deviceTrustSummary() -> String {
+        lock.lock()
+        let devId = activeSession?.deviceId ?? "none"
+        let shortDev = devId.count > 8 ? String(devId.prefix(8)) : devId
+        let status = lastTrustStatus
+        lock.unlock()
+        return "E2EE · dev:\(shortDev) · \(status)"
+    }
+
+    private func setTrustStatus(_ status: String) {
+        lock.lock()
+        lastTrustStatus = status
+        lock.unlock()
+    }
 
     func bootstrap(for session: MatrixSession) {
         lock.lock()
@@ -230,6 +246,7 @@ final class E2EEManager {
             }
             switch result {
             case .failure(let err):
+                strongSelf.setTrustStatus("key_upload_err: \(err.readableMessage)")
                 completion?(.failure(err))
             case .success:
                 strongSelf.lock.lock()
@@ -240,6 +257,7 @@ final class E2EEManager {
                 strongSelf.defaults.set(true, forKey: strongSelf.uploadedKeysFlag)
                 strongSelf.defaults.set(identityTag, forKey: strongSelf.uploadedKeysIdentityKey)
                 strongSelf.defaults.synchronize()
+                strongSelf.lastTrustStatus = "keys_uploaded"
                 strongSelf.lock.unlock()
 
                 if let savedRecovery = SessionStore.shared.loadRecoveryKey(),
@@ -249,6 +267,9 @@ final class E2EEManager {
                         completion?(.success(()))
                     }
                 } else {
+                    if strongSelf.defaults.string(forKey: strongSelf.crossSignedIdentityKey) == identityTag {
+                        strongSelf.setTrustStatus("cross_signed")
+                    }
                     completion?(.success(()))
                 }
             }
@@ -295,9 +316,11 @@ final class E2EEManager {
             }
             switch accountResult {
             case .failure(let err):
+                strongSelf.setTrustStatus("cs_fetch_err: \(err.readableMessage)")
                 completion(.failure(err))
             case .success(let secretData):
                 guard let encryptedMap = secretData["encrypted"] as? [String: Any], !encryptedMap.isEmpty else {
+                    strongSelf.setTrustStatus("cs_no_secret")
                     completion(.success(false))
                     return
                 }
@@ -333,6 +356,7 @@ final class E2EEManager {
                 }
 
                 guard let selfSigningSeedB64 = decryptedSeed, !selfSigningSeedB64.isEmpty else {
+                    strongSelf.setTrustStatus("cs_decrypt_fail")
                     completion(.success(false))
                     return
                 }
@@ -379,11 +403,13 @@ final class E2EEManager {
                 MatrixClient.shared.uploadKeySignatures(payload: uploadPayload) { uploadResult in
                     switch uploadResult {
                     case .failure(let err):
+                        strongSelf.setTrustStatus("cs_sig_err: \(err.readableMessage)")
                         completion(.failure(err))
                     case .success:
                         strongSelf.lock.lock()
                         strongSelf.defaults.set(identityTag, forKey: strongSelf.crossSignedIdentityKey)
                         strongSelf.defaults.synchronize()
+                        strongSelf.lastTrustStatus = "cross_signed"
                         strongSelf.lock.unlock()
                         completion(.success(true))
                     }

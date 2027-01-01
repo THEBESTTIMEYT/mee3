@@ -603,12 +603,41 @@ final class MatrixClient {
         }
     }
 
+    func appendLocalMessage(_ message: MatrixMessage) {
+        cacheLock.lock()
+        if var room = roomCache[message.roomId] {
+            if !room.messages.contains(where: { $0.eventId == message.eventId }) {
+                room.messages.append(message)
+                if message.timestampMs >= room.lastTimestampMs {
+                    room.lastTimestampMs = message.timestampMs
+                    room.lastMessagePreview = message.body
+                }
+                roomCache[message.roomId] = room
+            }
+        }
+        cacheLock.unlock()
+    }
+
     func updateLocalMessageEventId(roomId: String, localTempId: String, realEventId: String, state: MessageSendState) {
         cacheLock.lock()
         if var room = roomCache[roomId] {
             var updated = [MatrixMessage]()
+            var alreadyHasReal = room.messages.contains(where: { $0.eventId == realEventId })
             for var msg in room.messages {
                 if msg.eventId == localTempId {
+                    if alreadyHasReal {
+                        // Prefer preserving the local plaintext body if the echoed server copy failed decryption.
+                        let localBody = msg.body
+                        var idx = 0
+                        while idx < updated.count {
+                            if updated[idx].eventId == realEventId && !updated[idx].isDecrypted {
+                                updated[idx].body = localBody
+                                updated[idx].isDecrypted = true
+                            }
+                            idx += 1
+                        }
+                        continue
+                    }
                     msg = MatrixMessage(
                         eventId: realEventId,
                         roomId: msg.roomId,
@@ -623,6 +652,7 @@ final class MatrixClient {
                         sendState: state,
                         rawEvent: msg.rawEvent
                     )
+                    alreadyHasReal = true
                 }
                 updated.append(msg)
             }
@@ -1235,8 +1265,13 @@ final class MatrixClient {
             switch result {
             case .failure(let err):
                 completion(.failure(err))
-            case .success:
-                completion(.success(()))
+            case .success(let json):
+                if let failures = json["failures"] as? [String: Any], !failures.isEmpty {
+                    let detail = SafeJSON.encode(failures) ?? "signature rejected"
+                    completion(.failure(.apiError(code: "M_SIG_FAIL", message: detail)))
+                } else {
+                    completion(.success(()))
+                }
             }
         }
     }
