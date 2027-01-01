@@ -100,8 +100,12 @@ enum MatrixClientError: Error {
             return "Network error (\(code)): \(message)"
         case .http(let status, let body):
             if let obj = SafeJSON.parseObject(body),
-               let errMsg = obj["error"] as? String {
+               let errMsg = (obj["errorMessage"] as? String) ?? (obj["error"] as? String) {
                 return "HTTP \(status): \(errMsg)"
+            }
+            let trimmed = body.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return "HTTP \(status): \(String(trimmed.prefix(140)))"
             }
             return "HTTP \(status)"
         case .invalidJSON:

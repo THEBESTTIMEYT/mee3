@@ -14,6 +14,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
     private var composerBottomConstraint: NSLayoutConstraint?
 
     private var refreshTimer: Timer?
+    private var isSyncing = false
 
     init(room: MatrixRoom) {
         self.room = room
@@ -53,10 +54,11 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         refreshFromCache()
+        pollSyncAndRefresh()
         refreshTimer = Timer.scheduledTimer(
             timeInterval: 3.0,
             target: self,
-            selector: #selector(refreshFromCache),
+            selector: #selector(pollSyncAndRefresh),
             userInfo: nil,
             repeats: true
         )
@@ -200,6 +202,21 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
                     strongSelf.scrollToBottom(animated: !wasEmpty)
                 }
             }
+        }
+    }
+
+    @objc private func pollSyncAndRefresh() {
+        refreshFromCache()
+        if isSyncing {
+            return
+        }
+        isSyncing = true
+        MatrixClient.shared.sync(timeoutMs: 2500) { [weak self] _ in
+            guard let strongSelf = self else {
+                return
+            }
+            strongSelf.isSyncing = false
+            strongSelf.refreshFromCache()
         }
     }
 

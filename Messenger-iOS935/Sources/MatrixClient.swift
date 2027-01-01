@@ -142,8 +142,14 @@ final class MatrixClient {
                     return
                 }
                 guard let parsed = SafeJSON.parseObject(bodyStr) else {
-                    DispatchQueue.main.async {
-                        completion(.failure(.invalidJSON))
+                    if path.hasPrefix("/user/login") {
+                        DispatchQueue.main.async {
+                            completion(.success(["raw": bodyStr]))
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            completion(.failure(.invalidJSON))
+                        }
                     }
                     return
                 }
@@ -354,6 +360,7 @@ final class MatrixClient {
                 }
 
                 let jwtToken = (json["token"] as? String)
+                    ?? (json["loginToken"] as? String)
                     ?? (json["login_token"] as? String)
                     ?? (json["jwt"] as? String)
                 guard let validJWT = jwtToken, !validJWT.isEmpty else {
@@ -1155,6 +1162,13 @@ final class MatrixClient {
                             room.lastMessagePreview = body
                         }
                         continue
+                    } else if decryptedType == "com.beeper.message_send_status",
+                              let content = decrypted["content"] as? [String: Any] {
+                        applyMessageSendStatus(content: content, to: &room)
+                        continue
+                    } else if !decryptedType.isEmpty {
+                        // Decrypted cleanly (e.g., m.reaction or edit metadata); do not display as undecryptable.
+                        continue
                     }
                 }
 
@@ -1180,36 +1194,41 @@ final class MatrixClient {
                     room.lastMessagePreview = "Encrypted message"
                 }
             } else if type == "com.beeper.message_send_status" {
-                guard let content = ev["content"] as? [String: Any],
-                      let relates = content["m.relates_to"] as? [String: Any],
-                      let targetEventId = relates["event_id"] as? String,
-                      let status = content["status"] as? String else {
-                    continue
-                }
-                let reason = (content["message"] as? String)
-                    ?? (content["error"] as? String)
-                    ?? (content["reason"] as? String)
-                    ?? status
-                let upper = status.uppercased()
-                var idx = 0
-                while idx < room.messages.count {
-                    if room.messages[idx].eventId == targetEventId {
-                        if upper.contains("FAIL") {
-                            room.messages[idx].sendState = .failed
-                            room.messages[idx].decryptionError = reason
-                        } else if upper.contains("SUCCESS") {
-                            room.messages[idx].sendState = .sent
-                            room.messages[idx].decryptionError = nil
-                        }
-                        break
-                    }
-                    idx += 1
+                if let content = ev["content"] as? [String: Any] {
+                    applyMessageSendStatus(content: content, to: &room)
                 }
             }
         }
 
         room.messages.sort { lhs, rhs in
             return lhs.timestampMs < rhs.timestampMs
+        }
+    }
+
+    private func applyMessageSendStatus(content: [String: Any], to room: inout MatrixRoom) {
+        guard let relates = content["m.relates_to"] as? [String: Any],
+              let targetEventId = relates["event_id"] as? String,
+              let status = content["status"] as? String else {
+            return
+        }
+        let reason = (content["message"] as? String)
+            ?? (content["error"] as? String)
+            ?? (content["reason"] as? String)
+            ?? status
+        let upper = status.uppercased()
+        var idx = 0
+        while idx < room.messages.count {
+            if room.messages[idx].eventId == targetEventId {
+                if upper.contains("FAIL") {
+                    room.messages[idx].sendState = .failed
+                    room.messages[idx].decryptionError = reason
+                } else if upper.contains("SUCCESS") {
+                    room.messages[idx].sendState = .sent
+                    room.messages[idx].decryptionError = nil
+                }
+                break
+            }
+            idx += 1
         }
     }
 

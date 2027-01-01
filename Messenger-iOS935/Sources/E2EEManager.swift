@@ -487,13 +487,34 @@ final class E2EEManager {
                         strongSelf.setTrustStatus("cs_sig_err: \(err.readableMessage)")
                         completion(.failure(err))
                     case .success:
-                        strongSelf.lock.lock()
-                        strongSelf.defaults.set(identityTag, forKey: strongSelf.crossSignedIdentityKey)
-                        strongSelf.defaults.synchronize()
-                        strongSelf.lastTrustStatus = "cross_signed"
-                        strongSelf.resetOutboundSessionsLocked()
-                        strongSelf.lock.unlock()
-                        completion(.success(true))
+                        let expectedKeyId = "ed25519:\(selfSigningPub)"
+                        MatrixClient.shared.queryDeviceKeysWithTrust(userIds: [session.userId]) { verifyRes in
+                            switch verifyRes {
+                            case .failure(let qErr):
+                                strongSelf.setTrustStatus("cs_verify_err: \(qErr.readableMessage)")
+                                completion(.failure(qErr))
+                            case .success(let trust):
+                                let sigs = trust.signatureKeysByDevice["\(session.userId)|\(session.deviceId)"] ?? []
+                                if !trust.selfSigningKeyIds.isEmpty && !trust.selfSigningKeyIds.contains(expectedKeyId) {
+                                    let srvShort = trust.selfSigningKeyIds.joined(separator: ",")
+                                    strongSelf.setTrustStatus("cs_key_mismatch")
+                                    completion(.failure(.crypto(message: "Self-signing key mismatch: derived \(expectedKeyId), server has \(srvShort)")))
+                                    return
+                                }
+                                if !sigs.contains(expectedKeyId) {
+                                    strongSelf.setTrustStatus("cs_not_stored")
+                                    completion(.failure(.crypto(message: "Server did not store cross-signing signature \(expectedKeyId) for device \(session.deviceId) (sigs: \(sigs.joined(separator: ","))).")))
+                                    return
+                                }
+                                strongSelf.lock.lock()
+                                strongSelf.defaults.set(identityTag, forKey: strongSelf.crossSignedIdentityKey)
+                                strongSelf.defaults.synchronize()
+                                strongSelf.lastTrustStatus = "cross_signed"
+                                strongSelf.resetOutboundSessionsLocked()
+                                strongSelf.lock.unlock()
+                                completion(.success(true))
+                            }
+                        }
                     }
                 }
             }
@@ -708,9 +729,11 @@ final class E2EEManager {
                                     backupResponse: keysObj
                                 )
                                 // Ensure device keys are published and cross-signed with m.cross_signing.self_signing.
-                                strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: false, forceDeviceKeys: false) { _ in
+                                strongSelf.uploadKeysIfNeeded(forceOneTimeKeys: false, forceDeviceKeys: false) { trustRes in
                                     if summary.imported == 0 && summary.total > 0 {
                                         completion(.failure(.crypto(message: "Found \(summary.total) backed-up keys but could not decrypt them (\(backupAlg), err: \(summary.firstError)).")))
+                                    } else if case .failure(let trustErr) = trustRes {
+                                        completion(.failure(.crypto(message: "Imported \(summary.imported) room keys, but device cross-signing failed: \(trustErr.readableMessage)")))
                                     } else {
                                         completion(.success(summary.imported))
                                     }
