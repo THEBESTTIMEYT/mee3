@@ -939,12 +939,17 @@ final class E2EEManager {
                         return
                     }
 
+                    let trustStateTag: String
                     if !trustRes.selfSigningKeyIds.isEmpty {
                         strongSelf.lock.lock()
                         strongSelf.defaults.set(myIdentityTag, forKey: strongSelf.crossSignedIdentityKey)
                         strongSelf.defaults.synchronize()
                         strongSelf.lastTrustStatus = "cross_signed"
                         strongSelf.lock.unlock()
+                        trustStateTag = "cs"
+                    } else {
+                        strongSelf.setTrustStatus("no_srv_ss")
+                        trustStateTag = "no_ss"
                     }
 
                     // Determine which recipient devices have not yet received this Megolm session key.
@@ -1011,6 +1016,7 @@ final class E2EEManager {
 
                         var toDeviceMessages = [String: [String: [String: Any]]]()
                         var newlySharedTags = [String]()
+                        var failedNonSelfDevices = [String]()
                         let roomKeyEvent: [String: Any] = [
                             "type": "m.room_key",
                             "sender": session.userId,
@@ -1036,6 +1042,9 @@ final class E2EEManager {
                             var olmSess = strongSelf.olmSessionsByCurve[dev.curve25519Key]
                             if olmSess == nil {
                                 guard let otk = claimedOTKs[devTag] else {
+                                    if dev.userId != session.userId {
+                                        failedNonSelfDevices.append("\(dev.userId)/\(dev.deviceId)")
+                                    }
                                     continue
                                 }
                                 olmSess = dev.curve25519Key.withCString { cPtr in
@@ -1048,6 +1057,9 @@ final class E2EEManager {
                                 }
                             }
                             guard let activeOlmSess = olmSess else {
+                                if dev.userId != session.userId {
+                                    failedNonSelfDevices.append("\(dev.userId)/\(dev.deviceId)")
+                                }
                                 continue
                             }
 
@@ -1065,6 +1077,9 @@ final class E2EEManager {
                                 olm_bridge_encrypt_olm(activeOlmSess, rkPtr, &outMsgType)
                             }
                             guard let validEnc = encPtr else {
+                                if dev.userId != session.userId {
+                                    failedNonSelfDevices.append("\(dev.userId)/\(dev.deviceId)")
+                                }
                                 continue
                             }
                             let encBody = String(cString: validEnc)
@@ -1086,11 +1101,18 @@ final class E2EEManager {
                         }
                         strongSelf.lock.unlock()
 
+                        if !failedNonSelfDevices.isEmpty {
+                            strongSelf.setTrustStatus("\(trustStateTag)_bot_no_otk")
+                            completion(.failure(.crypto(message: "Missing one-time key for bridge device: \(failedNonSelfDevices.joined(separator: ", "))")))
+                            return
+                        }
+
                         if toDeviceMessages.isEmpty {
                             // If we already shared with at least one device previously, continue sending.
                             if !alreadyShared.isEmpty {
                                 finishEncryptAndReturn()
                             } else {
+                                strongSelf.setTrustStatus("\(trustStateTag)_no_otk")
                                 completion(.failure(.crypto(message: "Failed to claim one-time keys for room devices.")))
                             }
                             return
@@ -1099,6 +1121,7 @@ final class E2EEManager {
                         MatrixClient.shared.sendToDeviceEncrypted(messages: toDeviceMessages) { sendToDevResult in
                             switch sendToDevResult {
                             case .failure(let err):
+                                strongSelf.setTrustStatus("\(trustStateTag)_todev_err")
                                 completion(.failure(err))
                             case .success:
                                 strongSelf.lock.lock()
@@ -1107,6 +1130,7 @@ final class E2EEManager {
                                     updatedSet.insert(tag)
                                 }
                                 strongSelf.sharedDevicesByRoom[roomId] = updatedSet
+                                strongSelf.lastTrustStatus = "\(trustStateTag)_ok(\(updatedSet.count)/\(devices.count))"
                                 strongSelf.lock.unlock()
                                 finishEncryptAndReturn()
                             }

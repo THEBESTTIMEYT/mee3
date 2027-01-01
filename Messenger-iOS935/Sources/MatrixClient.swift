@@ -1032,7 +1032,10 @@ final class MatrixClient {
                       let status = content["status"] as? String else {
                     continue
                 }
-                let reason = (content["message"] as? String) ?? (content["reason"] as? String) ?? status
+                let reason = (content["message"] as? String)
+                    ?? (content["error"] as? String)
+                    ?? (content["reason"] as? String)
+                    ?? status
                 let upper = status.uppercased()
                 var idx = 0
                 while idx < room.messages.count {
