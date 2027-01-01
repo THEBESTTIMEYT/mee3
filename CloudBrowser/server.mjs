@@ -39,6 +39,7 @@ function sleep(ms) {
 
 async function setupVirtualDisplayAndAudio() {
   fs.mkdirSync('/tmp/pulse', { recursive: true });
+  fs.mkdirSync('/home/appuser/.config/pulse', { recursive: true });
   fs.mkdirSync('/home/appuser/chrome-profile', { recursive: true });
 
   const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x16`, '-ac', '-nolisten', 'tcp'], {
@@ -48,38 +49,58 @@ async function setupVirtualDisplayAndAudio() {
   xvfb.on('error', (e) => console.error('Xvfb error:', e));
   await sleep(800);
 
+  // Let PulseAudio's module-pipe-source create the FIFO itself; pre-creating causes "File exists" + unlink!
   try { fs.unlinkSync(FIFO_PATH); } catch {}
-  await runCmd('mkfifo', [FIFO_PATH]);
 
   const pa = spawn('pulseaudio', [
     '--daemonize=no',
     '--exit-idle-time=-1',
     '--disallow-exit',
+    '--use-pid-file=false',
+    '--disable-shm=yes',
     '-n',
-    '--load=module-native-protocol-unix',
+    '--load=module-native-protocol-unix auth-anonymous=1',
     '--load=module-null-sink sink_name=messenger_spk sink_properties=device.description=MessengerSpeaker',
     `--load=module-pipe-source source_name=messenger_mic file=${FIFO_PATH} format=s16le rate=8000 channels=1`,
   ], {
-    env: { ...process.env, PULSE_RUNTIME_PATH: '/tmp/pulse', XDG_RUNTIME_DIR: '/tmp/pulse' },
+    env: {
+      ...process.env,
+      PULSE_RUNTIME_PATH: '/tmp/pulse',
+      XDG_RUNTIME_DIR: '/tmp/pulse',
+      PULSE_COOKIE: '/tmp/pulse/cookie',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  pa.on('error', (e) => console.error('pulseaudio error:', e));
   pa.stderr.on('data', (d) => {
     const s = d.toString().trim();
     if (s) console.log('[pulse]', s);
   });
 
-  await sleep(1500);
+  // Wait up to 6s for PulseAudio to create the pipe-source FIFO
+  for (let i = 0; i < 30; i++) {
+    if (fs.existsSync(FIFO_PATH)) break;
+    await sleep(200);
+  }
   await runCmd('pactl', ['set-default-sink', 'messenger_spk']);
   await runCmd('pactl', ['set-default-source', 'messenger_mic']);
 
-  micFd = fs.openSync(FIFO_PATH, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-  const zeroFrame = Buffer.alloc(640, 0);
-  silenceTimer = setInterval(() => {
-    if (!micFd || audioClients.size === 0) return;
-    if (Date.now() - lastMicWriteAt > 80) {
-      try { fs.writeSync(micFd, zeroFrame); } catch {}
+  try {
+    if (!fs.existsSync(FIFO_PATH)) {
+      await runCmd('mkfifo', [FIFO_PATH]);
     }
-  }, 40);
+    micFd = fs.openSync(FIFO_PATH, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    const zeroFrame = Buffer.alloc(640, 0);
+    silenceTimer = setInterval(() => {
+      if (!micFd || audioClients.size === 0) return;
+      if (Date.now() - lastMicWriteAt > 80) {
+        try { fs.writeSync(micFd, zeroFrame); } catch {}
+      }
+    }, 40);
+  } catch (err) {
+    console.error('FIFO open warning:', err);
+    micFd = null;
+  }
 
   startParecLoop();
   startChromium('https://www.messenger.com');
