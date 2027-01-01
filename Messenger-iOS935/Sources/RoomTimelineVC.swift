@@ -820,7 +820,7 @@ final class RoomTimelineVC: UIViewController, UITableViewDataSource, UITableView
         cancelActiveRecording(deleteFile: true)
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.playAndRecord, withOptions: .defaultToSpeaker)
+            try audioSession.setCategory(.playAndRecord, options: .defaultToSpeaker)
             try audioSession.setActive(true)
 
             let fileURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("voice_\(Int64(Date().timeIntervalSince1970)).m4a")
