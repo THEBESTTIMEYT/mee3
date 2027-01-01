@@ -184,7 +184,7 @@ final class MatrixClient {
                     completion(.failure(.apiError(code: "M_INVALID", message: "whoami did not return user_id")))
                     return
                 }
-                let deviceId = (json["device_id"] as? String) ?? "MESSENGER_IOS9_\(Int(Date().timeIntervalSince1970))"
+                let deviceId = (json["device_id"] as? String) ?? "MESSENGER_IOS9_\(Int64(Date().timeIntervalSince1970))"
                 let newSession = MatrixSession(
                     homeserver: normalizedHS,
                     userId: userId,
@@ -856,30 +856,32 @@ final class MatrixClient {
         let fallbackUrl = "\(baseHS)/_matrix/media/v3/thumbnail/\(encServer)/\(encMedia)?width=96&height=96&method=crop"
 
         workQueue.async { [weak self] in
-            let fetchBytes: (String) -> Data? = { urlStr -> Data? in
-                var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
-                let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
-                    urlStr.withCString { urlPtr -> Int32 in
-                        token.withCString { tokPtr -> Int32 in
-                            return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 20, &response)
+            autoreleasepool {
+                let fetchBytes: (String) -> Data? = { urlStr -> Data? in
+                    var response = CurlHttpResponse(http_status: 0, curl_code: 0, body: nil, body_len: 0, error_msg: nil)
+                    let ok: Int32 = "GET".withCString { methodPtr -> Int32 in
+                        urlStr.withCString { urlPtr -> Int32 in
+                            token.withCString { tokPtr -> Int32 in
+                                return curl_http_request(methodPtr, urlPtr, tokPtr, nil, 20, &response)
+                            }
                         }
                     }
+                    var imageData: Data? = nil
+                    if ok == 1 && response.curl_code == 0 && response.http_status >= 200 && response.http_status < 300,
+                       let rawPtr = response.body, response.body_len > 0 {
+                        imageData = Data(bytes: rawPtr, count: response.body_len)
+                    }
+                    curl_http_response_free(&response)
+                    return imageData
                 }
-                var imageData: Data? = nil
-                if ok == 1 && response.curl_code == 0 && response.http_status >= 200 && response.http_status < 300,
-                   let rawPtr = response.body, response.body_len > 0 {
-                    imageData = Data(bytes: rawPtr, count: response.body_len)
-                }
-                curl_http_response_free(&response)
-                return imageData
-            }
 
-            let data = fetchBytes(primaryUrl) ?? fetchBytes(fallbackUrl)
-            if let validData = data {
-                self?.avatarCache.setObject(validData as NSData, forKey: mxcUrl as NSString)
-            }
-            DispatchQueue.main.async {
-                completion(data)
+                let data = fetchBytes(primaryUrl) ?? fetchBytes(fallbackUrl)
+                if let validData = data {
+                    self?.avatarCache.setObject(validData as NSData, forKey: mxcUrl as NSString)
+                }
+                DispatchQueue.main.async {
+                    completion(data)
+                }
             }
         }
     }

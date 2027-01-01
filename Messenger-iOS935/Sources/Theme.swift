@@ -27,7 +27,7 @@ enum Theme {
         for byteVal in seed.utf8 {
             hash = ((hash << 5) &+ hash) &+ UInt32(byteVal)
         }
-        let idx = Int(hash) % avatarPalette.count
+        let idx = Int(hash % UInt32(avatarPalette.count))
         return avatarPalette[idx]
     }
 
