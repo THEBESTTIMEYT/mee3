@@ -1279,9 +1279,8 @@ async function applyCookiesToChromium(raw, targetUrl = 'https://www.messenger.co
   }
   console.log('[cookies] applied', applied, 'of', cookies.length);
   if (applied > 0) {
-    const profileDir = '/home/appuser/chrome-profile';
     try {
-      fs.writeFileSync(`${profileDir}/saved_cookies.json`, typeof raw === 'string' ? raw : JSON.stringify(raw), 'utf8');
+      fs.writeFileSync(`${PROFILE_DIR}/saved_cookies.json`, typeof raw === 'string' ? raw : JSON.stringify(raw), 'utf8');
       console.log('[cookies] saved', applied, 'cookies to disk cache');
     } catch {}
   }
