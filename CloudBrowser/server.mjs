@@ -2,6 +2,7 @@ import http from 'node:http';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
 
 const parsedPort = parseInt(process.env.PORT || '10000', 10);
@@ -11,6 +12,11 @@ const SCREEN_W = 800;
 const SCREEN_H = 600;
 const FIFO_PATH = '/tmp/virtmic.fifo';
 const CDP_PORT = 9222;
+const PROFILE_DIR = process.env.CHROME_PROFILE_DIR
+  || (fs.existsSync('/data') ? '/data/chrome-profile' : '/home/appuser/chrome-profile');
+const TOTAL_MEM_MB = Math.round(os.totalmem() / (1024 * 1024));
+const CHROME_MAX_MEM_MB = parseInt(process.env.CHROME_MAX_MEM_MB || '', 10)
+  || (TOTAL_MEM_MB >= 1400 ? 768 : TOTAL_MEM_MB >= 900 ? 480 : 224);
 
 let chromeProc = null;
 let parecProc = null;
@@ -66,7 +72,7 @@ function ensureBridgeStarted(initialUrl = 'https://www.messenger.com') {
 async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.com') {
   fs.mkdirSync('/tmp/pulse', { recursive: true });
   fs.mkdirSync('/home/appuser/.config/pulse', { recursive: true });
-  fs.mkdirSync('/home/appuser/chrome-profile', { recursive: true });
+  fs.mkdirSync(PROFILE_DIR, { recursive: true });
 
   const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x16`, '-ac', '-nolisten', 'tcp'], {
     stdio: 'ignore',
@@ -186,7 +192,7 @@ function startParecLoop() {
 }
 
 function startChromium(initialUrl) {
-  const profileDir = '/home/appuser/chrome-profile';
+  const profileDir = PROFILE_DIR;
   try {
     fs.mkdirSync(profileDir, { recursive: true });
     fs.unlinkSync(`${profileDir}/SingletonLock`);
@@ -198,9 +204,10 @@ function startChromium(initialUrl) {
   if (!savedCookiesRaw && fs.existsSync(cookieBackupPath)) {
     try {
       savedCookiesRaw = fs.readFileSync(cookieBackupPath, 'utf8');
-      console.log('[cookies] loaded saved cookies from disk');
+      console.log('[cookies] loaded saved cookies from', cookieBackupPath);
     } catch {}
   }
+  console.log(`[chromium] profile=${profileDir} hostMem=${TOTAL_MEM_MB}MB v8Cap=${CHROME_MAX_MEM_MB}MB`);
 
   const args = [
     '--no-sandbox',
@@ -220,7 +227,7 @@ function startChromium(initialUrl) {
     '--disable-features=TranslateUI,MediaRouter,OptimizationHints,ProcessPerSiteUpToMainFrameThreshold',
     '--disable-blink-features=AutomationControlled',
     '--password-store=basic',
-    '--js-flags=--max-old-space-size=192',
+    `--js-flags=--max-old-space-size=${CHROME_MAX_MEM_MB}`,
     '--disk-cache-size=8388608',
     '--media-cache-size=4194304',
     '--no-first-run',
@@ -514,10 +521,10 @@ async function backupCookiesIfLoggedIn(tab) {
         const json = JSON.stringify(res.cookies);
         if (json !== savedCookiesRaw) {
           savedCookiesRaw = json;
-          const profileDir = '/home/appuser/chrome-profile';
           try {
-            fs.writeFileSync(`${profileDir}/saved_cookies.json`, json, 'utf8');
-            console.log('[cookies] auto-saved', res.cookies.length, 'session cookies to disk');
+            fs.mkdirSync(PROFILE_DIR, { recursive: true });
+            fs.writeFileSync(`${PROFILE_DIR}/saved_cookies.json`, json, 'utf8');
+            console.log('[cookies] auto-saved', res.cookies.length, 'session cookies to', PROFILE_DIR);
           } catch {}
         }
       }
@@ -566,17 +573,24 @@ async function clickElementViaXdotoolAndDom(tab, matchTerms) {
   })()`);
   if (!pos) return false;
   await fetch(`http://127.0.0.1:${CDP_PORT}/json/activate/${tab.id}`).catch(() => {});
-  await sleep(120);
-  // Real X11 hardware click satisfies WebRTC user-gesture checks reliably
-  await runCmd('xdotool', ['mousemove', '--sync', String(pos.x), String(pos.y), 'click', '1']);
+  await sleep(100);
+  // Dispatch direct CDP mouse events (accurate inside headless/kiosk viewport), with xdotool fallback
+  const mv = await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: pos.x, y: pos.y, button: 'none' });
+  await sleep(40);
+  const dn = await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+  await sleep(55);
+  const up = await cdpSendToTab(tab, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+  if (!mv || !dn || !up) {
+    await runCmd('xdotool', ['mousemove', '--sync', String(pos.x), String(pos.y), 'click', '1']);
+  }
   return true;
 }
 
 async function autoDialThread(uid, mode, gen) {
   autoDialState = 'dialing';
   const targetTerms = mode === 'video'
-    ? ['start a video call', 'video call', 'بدء مكالمة فيديو', 'مكالمة فيديو']
-    : ['start a voice call', 'start an audio call', 'voice call', 'audio call', 'بدء مكالمة صوتية', 'مكالمة صوتية'];
+    ? ['start a video call', 'video call', 'بدء مكالمة فيديو', 'إجراء مكالمة فيديو', 'مكالمة فيديو', 'اتصال فيديو']
+    : ['start a voice call', 'start an audio call', 'voice call', 'audio call', 'بدء مكالمة صوتية', 'إجراء مكالمة صوتية', 'مكالمة صوتية', 'اتصال صوتي'];
 
   for (let i = 0; i < 24; i++) {
     if (gen !== autoDialGen) return;

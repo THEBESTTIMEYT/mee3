@@ -26,8 +26,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1000 appuser \
-    && mkdir -p /app /tmp/pulse /home/appuser/chrome-profile \
-    && chown -R 1000:1000 /app /tmp/pulse /home/appuser
+    && mkdir -p /app /tmp/pulse /data /home/appuser/chrome-profile \
+    && chown -R 1000:1000 /app /tmp/pulse /data /home/appuser
 
 USER 1000
 WORKDIR /app
