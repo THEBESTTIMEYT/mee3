@@ -29,6 +29,7 @@ let browserRestartCount = 0;
 let callAudioActive = false;
 let lastStatusObj = null;
 let lastStatusAt = 0;
+let savedCookiesRaw = String(process.env.FB_COOKIES || '').trim();
 const audioClients = new Set();
 
 process.on('uncaughtException', (err) => {
@@ -127,11 +128,6 @@ async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.c
   }
 
   startChromium(initialUrl);
-  if (process.env.FB_COOKIES && String(process.env.FB_COOKIES).trim()) {
-    applyCookiesToChromium(String(process.env.FB_COOKIES), initialUrl).catch((e) => {
-      console.error('[cookies] auto-apply error:', e && e.message ? e.message : e);
-    });
-  }
   bridgeReady = true;
 }
 
@@ -207,7 +203,7 @@ function startChromium(initialUrl) {
     '--disable-default-apps',
     '--disable-features=TranslateUI,MediaRouter,OptimizationHints',
     '--disable-blink-features=AutomationControlled',
-    '--js-flags=--max-old-space-size=160',
+    '--js-flags=--max-old-space-size=144',
     '--disk-cache-size=16777216',
     '--media-cache-size=8388608',
     '--no-first-run',
@@ -236,6 +232,11 @@ function startChromium(initialUrl) {
     stdio: 'ignore',
   });
   chromeProc.on('error', (e) => console.error('chromium error:', e));
+  if (savedCookiesRaw) {
+    applyCookiesToChromium(savedCookiesRaw, initialUrl).catch((e) => {
+      console.error('[cookies] auto-apply error:', e && e.message ? e.message : e);
+    });
+  }
   chromeProc.on('exit', (code, signal) => {
     console.log(`chromium exited (code=${code}, signal=${signal})`);
     browserRestartCount++;
@@ -1031,6 +1032,9 @@ function go(e){e.preventDefault();var v=document.getElementById('t').value.trim(
       const body = await readJsonBody(req);
       const raw = typeof body.cookies === 'string' ? body.cookies : JSON.stringify(body.cookies || []);
       const result = await applyCookiesToChromium(raw, String(body.url || 'https://www.messenger.com/'));
+      if (result.ok) {
+        savedCookiesRaw = raw;
+      }
       lastJpegAt = 0;
       res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result));
@@ -1143,22 +1147,28 @@ function parseCookiesInput(raw) {
   if (text.startsWith('[')) {
     const arr = JSON.parse(text);
     if (Array.isArray(arr)) {
+      const coreAuth = new Set(['c_user', 'xs', 'datr', 'sb', 'fr', 'dpr', 'wd']);
       for (const c of arr) {
         if (!c || !c.name || c.value === undefined || c.value === null) continue;
         const name = String(c.name).trim();
         const value = String(c.value);
         const domain = String(c.domain || '.facebook.com').trim();
         const expires = Number(c.expirationDate || c.expires || defaultExp);
-        out.push({
+        const base = {
           name,
           value,
-          domain,
           path: String(c.path || '/'),
           secure: c.secure !== false,
           httpOnly: !!c.httpOnly,
           sameSite: c.sameSite === 'no_restriction' || c.sameSite === 'None' ? 'None' : (c.sameSite === 'strict' ? 'Strict' : 'Lax'),
           expires: Number.isFinite(expires) && expires > 0 ? expires : defaultExp,
-        });
+        };
+        if (coreAuth.has(name)) {
+          out.push({ ...base, domain: '.facebook.com', sameSite: 'None' });
+          out.push({ ...base, domain: '.messenger.com', sameSite: 'None' });
+        } else {
+          out.push({ ...base, domain });
+        }
       }
       return out;
     }
