@@ -185,6 +185,22 @@ function startParecLoop() {
 }
 
 function startChromium(initialUrl) {
+  const profileDir = '/home/appuser/chrome-profile';
+  try {
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.unlinkSync(`${profileDir}/SingletonLock`);
+    fs.unlinkSync(`${profileDir}/SingletonSocket`);
+    fs.unlinkSync(`${profileDir}/SingletonCookie`);
+  } catch {}
+
+  const cookieBackupPath = `${profileDir}/saved_cookies.json`;
+  if (!savedCookiesRaw && fs.existsSync(cookieBackupPath)) {
+    try {
+      savedCookiesRaw = fs.readFileSync(cookieBackupPath, 'utf8');
+      console.log('[cookies] loaded saved cookies from disk');
+    } catch {}
+  }
+
   const args = [
     '--no-sandbox',
     '--disable-setuid-sandbox',
@@ -193,7 +209,6 @@ function startChromium(initialUrl) {
     '--disable-software-rasterizer',
     '--disable-gpu-compositing',
     '--disable-accelerated-2d-canvas',
-    '--renderer-process-limit=1',
     '--disable-site-isolation-trials',
     '--disable-extensions',
     '--disable-background-networking',
@@ -201,9 +216,10 @@ function startChromium(initialUrl) {
     '--disable-translate',
     '--disable-component-update',
     '--disable-default-apps',
-    '--disable-features=TranslateUI,MediaRouter,OptimizationHints',
+    '--disable-features=TranslateUI,MediaRouter,OptimizationHints,ProcessPerSiteUpToMainFrameThreshold',
     '--disable-blink-features=AutomationControlled',
-    '--js-flags=--max-old-space-size=144',
+    '--password-store=basic',
+    '--js-flags=--max-old-space-size=280',
     '--disk-cache-size=16777216',
     '--media-cache-size=8388608',
     '--no-first-run',
@@ -216,7 +232,7 @@ function startChromium(initialUrl) {
     '--force-device-scale-factor=1',
     `--window-size=${SCREEN_W},${SCREEN_H}`,
     '--window-position=0,0',
-    '--user-data-dir=/home/appuser/chrome-profile',
+    `--user-data-dir=${profileDir}`,
     '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     initialUrl,
   ];
@@ -488,8 +504,31 @@ async function inspectPageState() {
     }
   }
 
+async function backupCookiesIfLoggedIn(tab) {
+  try {
+    const res = await cdpSendToTab(tab, 'Network.getAllCookies');
+    if (res && Array.isArray(res.cookies) && res.cookies.length > 0) {
+      const hasAuth = res.cookies.some((c) => c.name === 'c_user' || c.name === 'xs');
+      if (hasAuth) {
+        const json = JSON.stringify(res.cookies);
+        if (json !== savedCookiesRaw) {
+          savedCookiesRaw = json;
+          const profileDir = '/home/appuser/chrome-profile';
+          try {
+            fs.writeFileSync(`${profileDir}/saved_cookies.json`, json, 'utf8');
+            console.log('[cookies] auto-saved', res.cookies.length, 'session cookies to disk');
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+}
+
   const primary = await cdpEvalOnTab(ordered[0], expr);
   if (primary) {
+    if (primary.status === 'ready' || primary.status === 'in_call' || primary.status === 'ringing') {
+      backupCookiesIfLoggedIn(ordered[0]).catch(() => {});
+    }
     return { ok: true, ...primary, autoDialState, audioClients: audioClients.size };
   }
   return { ok: true, status: 'loading', callerName: '', hasCallButtons: false, url: ordered[0].url || '', autoDialState, audioClients: audioClients.size };
@@ -1219,6 +1258,13 @@ async function applyCookiesToChromium(raw, targetUrl = 'https://www.messenger.co
     if (res && res.success) applied++;
   }
   console.log('[cookies] applied', applied, 'of', cookies.length);
+  if (applied > 0) {
+    const profileDir = '/home/appuser/chrome-profile';
+    try {
+      fs.writeFileSync(`${profileDir}/saved_cookies.json`, typeof raw === 'string' ? raw : JSON.stringify(raw), 'utf8');
+      console.log('[cookies] saved', applied, 'cookies to disk cache');
+    } catch {}
+  }
   await cdpSendToTab(tab, 'Page.navigate', { url: targetUrl });
   lastJpegAt = 0;
   return { ok: applied > 0, count: applied };
