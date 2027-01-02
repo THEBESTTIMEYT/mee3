@@ -40,7 +40,7 @@ if [ ! -f "${PREFIX}/lib/libcrypto.a" ]; then
   echo "==> Building OpenSSL ${OPENSSL_VERSION} for armv7-apple-ios9.0..."
   cd "${SRC_DIR}"
   if [ ! -d "openssl-${OPENSSL_VERSION}" ]; then
-    curl -fSL "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+    curl --retry 5 --retry-delay 3 --retry-all-errors -fSL "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
     tar -xzf openssl.tar.gz
   fi
   cd "openssl-${OPENSSL_VERSION}"
@@ -103,7 +103,7 @@ if [ ! -f "${PREFIX}/lib/libcurl.a" ]; then
   echo "==> Building libcurl ${CURL_VERSION} for armv7-apple-ios9.0..."
   cd "${SRC_DIR}"
   if [ ! -d "curl-${CURL_VERSION}" ]; then
-    curl -fSL "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" -o curl.tar.gz
+    curl --retry 5 --retry-delay 3 --retry-all-errors -fSL "https://curl.se/download/curl-${CURL_VERSION}.tar.gz" -o curl.tar.gz
     tar -xzf curl.tar.gz
   fi
   cd "curl-${CURL_VERSION}"

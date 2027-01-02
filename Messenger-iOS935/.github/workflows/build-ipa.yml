@@ -31,7 +31,7 @@ jobs:
           # Download prebuilt Procursus ldid directly (avoids 9-min Homebrew openssl@3 source build & link conflict)
           if ! command -v ldid >/dev/null 2>&1; then
             echo "==> Downloading prebuilt ldid_macosx_x86_64..."
-            curl -fSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64" -o /tmp/ldid
+            curl --retry 5 --retry-delay 3 --retry-all-errors -fSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64" -o /tmp/ldid
             sudo install -m755 /tmp/ldid /usr/local/bin/ldid
             rm -f /tmp/ldid
           fi
@@ -59,7 +59,7 @@ jobs:
         run: |
           if [ ! -d "${SWIFT_TOOLCHAIN_DIR}" ]; then
             echo "==> Downloading Swift 5.1.5 macOS toolchain..."
-            curl -fSL "${SWIFT_TOOLCHAIN_URL}" -o /tmp/swift-5.1.5.pkg
+            curl --retry 5 --retry-delay 3 --retry-all-errors -fSL "${SWIFT_TOOLCHAIN_URL}" -o /tmp/swift-5.1.5.pkg
             sudo installer -pkg /tmp/swift-5.1.5.pkg -target /
             rm -f /tmp/swift-5.1.5.pkg
           fi
