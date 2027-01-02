@@ -1980,7 +1980,7 @@ final class MatrixClient {
         if let colonIdx = localPart.firstIndex(of: ":") {
             localPart = String(localPart[..<colonIdx])
         }
-        let prefixes = ["meta_", "facebook_", "messenger_"]
+        let prefixes = ["facebookgo_", "meta_", "facebook_", "messenger_", "fb_"]
         for prefix in prefixes {
             if localPart.hasPrefix(prefix) {
                 let rawUid = String(localPart.dropFirst(prefix.count))
@@ -1988,6 +1988,10 @@ final class MatrixClient {
                     return rawUid
                 }
             }
+        }
+        let digits = localPart.filter { $0 >= "0" && $0 <= "9" }
+        if digits.count >= 8 {
+            return digits
         }
         return nil
     }
