@@ -127,6 +127,11 @@ async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.c
   }
 
   startChromium(initialUrl);
+  if (process.env.FB_COOKIES && String(process.env.FB_COOKIES).trim()) {
+    applyCookiesToChromium(String(process.env.FB_COOKIES), initialUrl).catch((e) => {
+      console.error('[cookies] auto-apply error:', e && e.message ? e.message : e);
+    });
+  }
   bridgeReady = true;
 }
 
@@ -793,6 +798,22 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (!checkToken(reqUrl, req.headers)) {
+    if (reqUrl.pathname === '/' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud Messenger</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#fff;font-family:sans-serif">
+<form onsubmit="go(event)" style="background:#1e293b;padding:24px;border-radius:14px;width:90%;max-width:360px;text-align:center">
+  <h3 style="margin:0 0 12px">Cloud Messenger</h3>
+  <input id="t" type="password" placeholder="Paste BRIDGE_TOKEN" style="width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;margin-bottom:12px"/>
+  <button type="submit" style="width:100%;padding:10px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-weight:bold;cursor:pointer">Open</button>
+</form>
+<script>
+var saved=localStorage.getItem('bridge_token')||'';
+if(saved&&!location.search.includes('token=')){location.replace('/?token='+encodeURIComponent(saved));}
+function go(e){e.preventDefault();var v=document.getElementById('t').value.trim();if(!v)return;localStorage.setItem('bridge_token',v);location.href='/?token='+encodeURIComponent(v);}
+</script></body></html>`);
+      return;
+    }
     res.writeHead(401, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Unauthorized' }));
     return;
@@ -1004,6 +1025,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (reqUrl.pathname === '/cookies' && req.method === 'POST') {
+    try {
+      ensureBridgeStarted('https://www.messenger.com');
+      const body = await readJsonBody(req);
+      const raw = typeof body.cookies === 'string' ? body.cookies : JSON.stringify(body.cookies || []);
+      const result = await applyCookiesToChromium(raw, String(body.url || 'https://www.messenger.com/'));
+      lastJpegAt = 0;
+      res.writeHead(result.ok ? 200 : 400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }));
+    }
+    return;
+  }
+
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud Messenger</title></head>
 <body style="margin:0;background:#111;color:#fff;font-family:sans-serif;text-align:center;">
@@ -1013,6 +1050,11 @@ const server = http.createServer(async (req, res) => {
   <button onclick="send({action:'scroll',dy:3})">Scroll Down</button>
   <button onclick="send({action:'key',key:'Return'})">Enter</button>
   <button onclick="send({action:'open',url:'https://www.messenger.com/'})">Open Messenger</button>
+</div>
+<div style="padding:8px;background:#111827;border-bottom:1px solid #374151;display:flex;gap:6px;justify-content:center;align-items:center;flex-wrap:wrap">
+  <input id="ck" type="password" placeholder="Paste FB/Messenger cookies (JSON or c_user=...; xs=...;)" style="width:360px;max-width:70vw;padding:6px;border-radius:6px;border:1px solid #4b5563;background:#0f172a;color:#fff"/>
+  <button onclick="importCookies()" style="padding:6px 12px;border-radius:6px;background:#2563eb;color:#fff;border:0;cursor:pointer">Import Cookies</button>
+  <span id="ckmsg" style="font-size:12px;color:#93c5fd"></span>
 </div>
 <img id="scr" style="max-width:100%;height:auto;cursor:pointer;display:block;margin:8px auto"/>
 <script>
@@ -1026,6 +1068,24 @@ function send(body){
   xh.setRequestHeader('Content-Type','application/json');
   xh.onload=function(){setTimeout(refresh,150);};
   xh.send(JSON.stringify(body));
+}
+function importCookies(){
+  var val=document.getElementById('ck').value.trim();
+  var msg=document.getElementById('ckmsg');
+  if(!val){msg.textContent='Paste cookies first';return;}
+  msg.textContent='Applying...';
+  var xh=new XMLHttpRequest();
+  xh.open('POST','/cookies'+(tok?'?token='+encodeURIComponent(tok):''),true);
+  xh.setRequestHeader('Content-Type','application/json');
+  xh.onload=function(){
+    try{
+      var r=JSON.parse(xh.responseText||'{}');
+      msg.textContent=r.ok?('OK ('+r.count+' cookies) - opening Messenger...'):('Error: '+(r.error||xh.status));
+      if(r.ok)document.getElementById('ck').value='';
+    }catch(e){msg.textContent='Error '+xh.status;}
+    setTimeout(refresh,600);
+  };
+  xh.send(JSON.stringify({cookies:val}));
 }
 refresh();
 setInterval(refresh,600);
@@ -1073,3 +1133,83 @@ server.on('error', (err) => {
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`CloudBrowser Call Bridge listening on 0.0.0.0:${PORT} (lazy Chromium mode)`);
 });
+
+function parseCookiesInput(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const defaultExp = Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 365;
+  const out = [];
+
+  if (text.startsWith('[')) {
+    const arr = JSON.parse(text);
+    if (Array.isArray(arr)) {
+      for (const c of arr) {
+        if (!c || !c.name || c.value === undefined || c.value === null) continue;
+        const name = String(c.name).trim();
+        const value = String(c.value);
+        const domain = String(c.domain || '.facebook.com').trim();
+        const expires = Number(c.expirationDate || c.expires || defaultExp);
+        out.push({
+          name,
+          value,
+          domain,
+          path: String(c.path || '/'),
+          secure: c.secure !== false,
+          httpOnly: !!c.httpOnly,
+          sameSite: c.sameSite === 'no_restriction' || c.sameSite === 'None' ? 'None' : (c.sameSite === 'strict' ? 'Strict' : 'Lax'),
+          expires: Number.isFinite(expires) && expires > 0 ? expires : defaultExp,
+        });
+      }
+      return out;
+    }
+  }
+
+  // Fallback: "c_user=...; xs=...; datr=...;" cookie header string
+  const parts = text.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (!name || !value) continue;
+    for (const domain of ['.facebook.com', '.messenger.com']) {
+      out.push({
+        name,
+        value,
+        domain,
+        path: '/',
+        secure: true,
+        httpOnly: name === 'xs' || name === 'datr' || name === 'sb' || name === 'fr',
+        sameSite: 'None',
+        expires: defaultExp,
+      });
+    }
+  }
+  return out;
+}
+
+async function applyCookiesToChromium(raw, targetUrl = 'https://www.messenger.com/') {
+  const cookies = parseCookiesInput(raw);
+  if (!cookies.length) {
+    return { ok: false, count: 0, error: 'No valid cookies found' };
+  }
+  let tab = null;
+  for (let i = 0; i < 20; i++) {
+    const tabs = await listCdpTabs();
+    tab = pickBestTab(tabs, false);
+    if (tab) break;
+    await sleep(400);
+  }
+  if (!tab) {
+    return { ok: false, count: 0, error: 'Chromium not ready yet' };
+  }
+  let applied = 0;
+  for (const c of cookies) {
+    const res = await cdpSendToTab(tab, 'Network.setCookie', c);
+    if (res && res.success) applied++;
+  }
+  console.log('[cookies] applied', applied, 'of', cookies.length);
+  await cdpSendToTab(tab, 'Page.navigate', { url: targetUrl });
+  lastJpegAt = 0;
+  return { ok: applied > 0, count: applied };
+}
