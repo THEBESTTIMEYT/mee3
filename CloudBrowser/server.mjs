@@ -243,7 +243,7 @@ function startChromium(initialUrl) {
     '--window-position=0,0',
     `--user-data-dir=${profileDir}`,
     '--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-    initialUrl,
+    savedCookiesRaw ? 'about:blank' : initialUrl,
   ];
   chromeProc = spawn('chromium', args, {
     env: {
@@ -1233,9 +1233,10 @@ function parseCookiesInput(raw) {
           expires: Number.isFinite(expires) && expires > 0 ? expires : defaultExp,
         };
         if (coreAuth.has(name)) {
-          out.push({ ...base, domain: '.facebook.com', sameSite: 'None' });
-          out.push({ ...base, domain: '.messenger.com', sameSite: 'None' });
+          out.push({ ...base, domain: '.facebook.com', secure: true, sameSite: 'None' });
+          out.push({ ...base, domain: '.messenger.com', secure: true, sameSite: 'None' });
         } else {
+          if (base.sameSite === 'None') base.secure = true;
           out.push({ ...base, domain });
         }
       }
