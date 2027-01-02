@@ -22,6 +22,7 @@ let chromeProc = null;
 let parecProc = null;
 let micFd = null;
 let silenceTimer = null;
+let cookieBackupTimer = null;
 let lastMicWriteAt = 0;
 let lastJpeg = null;
 let lastJpegAt = 0;
@@ -260,6 +261,15 @@ function startChromium(initialUrl) {
     applyCookiesToChromium(savedCookiesRaw, initialUrl).catch((e) => {
       console.error('[cookies] auto-apply error:', e && e.message ? e.message : e);
     });
+  }
+  if (!cookieBackupTimer) {
+    cookieBackupTimer = setInterval(async () => {
+      try {
+        const tabs = await listCdpTabs();
+        const tab = pickBestTab(tabs, false);
+        if (tab) await backupCookiesIfLoggedIn(tab);
+      } catch {}
+    }, 30000);
   }
   chromeProc.on('exit', (code, signal) => {
     console.log(`chromium exited (code=${code}, signal=${signal})`);
@@ -512,6 +522,16 @@ async function inspectPageState() {
     }
   }
 
+  const primary = await cdpEvalOnTab(ordered[0], expr);
+  if (primary) {
+    if (primary.status === 'ready' || primary.status === 'in_call' || primary.status === 'ringing') {
+      backupCookiesIfLoggedIn(ordered[0]).catch(() => {});
+    }
+    return { ok: true, ...primary, autoDialState, audioClients: audioClients.size };
+  }
+  return { ok: true, status: 'loading', callerName: '', hasCallButtons: false, url: ordered[0].url || '', autoDialState, audioClients: audioClients.size };
+}
+
 async function backupCookiesIfLoggedIn(tab) {
   try {
     const res = await cdpSendToTab(tab, 'Network.getAllCookies');
@@ -530,16 +550,6 @@ async function backupCookiesIfLoggedIn(tab) {
       }
     }
   } catch {}
-}
-
-  const primary = await cdpEvalOnTab(ordered[0], expr);
-  if (primary) {
-    if (primary.status === 'ready' || primary.status === 'in_call' || primary.status === 'ringing') {
-      backupCookiesIfLoggedIn(ordered[0]).catch(() => {});
-    }
-    return { ok: true, ...primary, autoDialState, audioClients: audioClients.size };
-  }
-  return { ok: true, status: 'loading', callerName: '', hasCallButtons: false, url: ordered[0].url || '', autoDialState, audioClients: audioClients.size };
 }
 
 async function dismissCookieBannerIfPresent(tab) {
