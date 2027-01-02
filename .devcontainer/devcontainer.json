@@ -10,5 +10,5 @@
     }
   },
   "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends chromium xvfb xdotool pulseaudio pulseaudio-utils fonts-liberation fonts-dejavu-core procps && mkdir -p $HOME/chrome-profile /tmp/pulse",
-  "postStartCommand": "pkill -f 'CloudBrowser/server.mjs' || true; nohup env DISPLAY=:99 PULSE_RUNTIME_PATH=/tmp/pulse XDG_RUNTIME_DIR=/tmp/pulse CHROME_PROFILE_DIR=$HOME/chrome-profile PORT=10000 node CloudBrowser/server.mjs > /tmp/cloudbrowser.log 2>&1 &"
+  "postStartCommand": "pkill -f '[C]loudBrowser/server.mjs' || true; nohup env DISPLAY=:99 PULSE_RUNTIME_PATH=/tmp/pulse XDG_RUNTIME_DIR=/tmp/pulse CHROME_PROFILE_DIR=$HOME/chrome-profile PORT=10000 node CloudBrowser/server.mjs </dev/null >/tmp/cloudbrowser.log 2>&1 &"
 }
