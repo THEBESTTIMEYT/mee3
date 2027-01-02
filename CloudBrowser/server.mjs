@@ -20,6 +20,7 @@ let lastMicWriteAt = 0;
 let lastJpeg = null;
 let lastJpegAt = 0;
 let captureInFlight = false;
+let lastCaptureStartAt = 0;
 let autoDialGen = 0;
 let autoDialState = 'idle'; // idle | dialing | clicked | needs_login | timeout
 let bridgeReady = false;
@@ -683,17 +684,21 @@ async function captureScreenJpeg() {
     return lastJpeg;
   }
   if (captureInFlight) {
-    return lastJpeg;
+    if (now - lastCaptureStartAt > 4000) {
+      captureInFlight = false;
+    } else {
+      return lastJpeg;
+    }
   }
   captureInFlight = true;
+  lastCaptureStartAt = Date.now();
   try {
     const tabs = await listCdpTabs();
-    const tab = pickBestTab(tabs, true);
+    const tab = pickBestTab(tabs, true) || (tabs.length > 0 ? tabs[0] : null);
     if (!tab) return lastJpeg;
     const res = await cdpSendToTab(tab, 'Page.captureScreenshot', {
       format: 'jpeg',
       quality: 45,
-      fromSurface: true,
     });
     if (res && res.data) {
       lastJpeg = Buffer.from(res.data, 'base64');
@@ -1166,6 +1171,7 @@ server.on('upgrade', (req, socket) => {
   );
   socket.setNoDelay(true);
   ensureBridgeStarted('https://www.messenger.com');
+  setCallAudioActive(true);
   attachWsAudioSocket(socket);
 });
 

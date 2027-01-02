@@ -10,6 +10,7 @@ final class MatrixClient {
     private let syncQueue = DispatchQueue(label: "com.messenger.ios9.matrix_sync", qos: .userInitiated)
     private let cloudQueue = DispatchQueue(label: "com.messenger.ios9.cloud_browser", qos: .userInitiated)
     private let cloudInputQueue = DispatchQueue(label: "com.messenger.ios9.cloud_input", qos: .userInteractive)
+    private let cloudFrameQueue = DispatchQueue(label: "com.messenger.ios9.cloud_frame", qos: .userInteractive)
     private var session: MatrixSession?
     private var roomCache: [String: MatrixRoom] = [:]
     private let avatarCache = NSCache<NSString, NSData>()
@@ -2163,7 +2164,7 @@ final class MatrixClient {
     }
 
     func fetchCloudBrowserScreen(baseURL: String, token: String, completion: @escaping (Data?) -> Void) {
-        cloudQueue.async {
+        cloudFrameQueue.async {
             let cleanBase = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
             let ts = Int64(Date().timeIntervalSince1970 * 1000.0)
             var url = "\(cleanBase)/screen.jpg?t=\(ts)"

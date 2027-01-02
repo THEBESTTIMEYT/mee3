@@ -3438,6 +3438,12 @@ final class CloudBrowserVC: UIViewController {
             if let jpegData = data, let img = UIImage(data: jpegData) {
                 strongSelf.screenImageView.image = img
                 strongSelf.loadingLabel.isHidden = true
+            } else if strongSelf.screenImageView.image == nil {
+                let isRTL = SessionStore.shared.isRTLPreferred()
+                strongSelf.loadingLabel.isHidden = false
+                strongSelf.loadingLabel.text = isRTL
+                    ? "جاري إيقاظ السيرفر السحابي...\n(يستغرق 30–50 ثانية في الخطة المجانية)"
+                    : "Waking up cloud server...\n(takes 30-50s on free plan)"
             }
         }
     }
