@@ -5,12 +5,14 @@ Run real **Facebook Messenger** WebRTC calls (`https://www.messenger.com`) insid
 ## Why Render Free (512 MB) Freezes
 Meta has **no** open-source native calling library (unlike WhatsApp's `meowcaller`). Messenger calls require a real Chromium browser with WebRTC (`Rsys`), which needs **1 GB–2 GB RAM** and a **persistent `/data` disk** so your login cookies are never wiped on restart.
 
-## Best Free, No-PC Hosting Options (Zero Freezing, Permanent Login)
-1. **ClawCloud Run (`run.claw.cloud`) — No Credit Card Needed**
-   - Gives **$5/month recurring free credit** (requires GitHub account older than 180 days).
-   - Deploy `CloudBrowser/` via Docker, set RAM to **1–2 GB**, and mount a persistent volume at **`/data`**.
-   - `server.mjs` automatically detects `/data` and raises Chromium's V8 memory cap to prevent GC freezes and keeps your Messenger login saved permanently in `/data/chrome-profile/saved_cookies.json`.
-
-2. **Oracle Cloud Always Free — Strongest Forever Free**
+## Live Free, No-PC Hosting Options
+1. **Oracle Cloud Always Free (`https://www.oracle.com/cloud/free/`) — Best Overall**
    - Up to **4 ARM cores / 24 GB RAM**, always on (never sleeps), permanent disk at `/data`.
    - Requires a credit card for identity verification only ($0 charged).
+   - `server.mjs` automatically detects `/data`, raises Chromium's V8 memory cap, and persists your Messenger session in `/data/chrome-profile/saved_cookies.json`.
+
+2. **Leapcell (`https://leapcell.io`) — High RAM Hobby Tier**
+   - Up to **4 GB RAM** on the free tier (sleeps when idle). If using ephemeral storage, set your `FB_COOKIES` environment variable to keep login restored automatically.
+
+3. **Northflank (`https://app.northflank.com`) — Developer Sandbox**
+   - Always-on free sandbox tier (up to 2 services + 1 DB).

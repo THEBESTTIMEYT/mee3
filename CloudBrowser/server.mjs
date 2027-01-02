@@ -71,7 +71,7 @@ function ensureBridgeStarted(initialUrl = 'https://www.messenger.com') {
 
 async function setupVirtualDisplayAndAudio(initialUrl = 'https://www.messenger.com') {
   fs.mkdirSync('/tmp/pulse', { recursive: true });
-  fs.mkdirSync('/home/appuser/.config/pulse', { recursive: true });
+  try { fs.mkdirSync(`${os.homedir()}/.config/pulse`, { recursive: true }); } catch {}
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
 
   const xvfb = spawn('Xvfb', [':99', '-screen', '0', `${SCREEN_W}x${SCREEN_H}x16`, '-ac', '-nolisten', 'tcp'], {
